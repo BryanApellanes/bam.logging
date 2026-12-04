@@ -13,9 +13,16 @@ namespace Bam.Logging
         /// <param name="options">The settings; null takes the defaults.</param>
         /// <exception cref="ArgumentNullException"><paramref name="committer"/> is null.</exception>
         public BatchCommittingLogger(ILogEventBatchCommitter committer, RemoteLoggerOptions? options = null)
-            : base(options)
+            : base(OptionsFor(committer, options))
         {
-            _committer = committer ?? throw new ArgumentNullException(nameof(committer));
+            _committer = committer;
+        }
+
+        // Checked before the base constructor runs, so a null committer doesn't leave a commit thread behind.
+        private static RemoteLoggerOptions? OptionsFor(ILogEventBatchCommitter committer, RemoteLoggerOptions? options)
+        {
+            ArgumentNullException.ThrowIfNull(committer);
+            return options;
         }
 
         /// <inheritdoc />

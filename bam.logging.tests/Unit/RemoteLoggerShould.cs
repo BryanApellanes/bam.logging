@@ -241,13 +241,100 @@ public class RemoteLoggerShould
                 Stopwatch watch = Stopwatch.StartNew();
                 logger.Dispose();
                 watch.Stop();
-                return new HangOutcome(watch.Elapsed, committer.Attempts.Count);
+                return new HangOutcome(watch.Elapsed, committer.Attempts.Count, logger.DroppedBufferedEventCount, logger.BufferedEventCount);
             })
             .TheTest
             .ShouldPass<HangOutcome>((because, outcome) =>
             {
                 because.ItsTrue("the send was tried", outcome.Attempts >= 1);
                 because.ItsTrue($"dispose returns soon after the timeout ({outcome.Elapsed.TotalMilliseconds:0} ms)", outcome.Elapsed < TimeSpan.FromSeconds(5));
+                because.ItsTrue("the event dispose couldn't send is counted as dropped, not lost without trace", outcome.Dropped == 1 && outcome.Buffered == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void StopWaitingOnAStoreThatIgnoresCancellation()
+    {
+        When.A<RecordingCommitter>("never answers and ignores cancellation, for a logger with a 200 ms dispose timeout",
+            () => new RecordingCommitter { HangIgnoringCancellation = true },
+            committer =>
+            {
+                BatchCommittingLogger logger = new BatchCommittingLogger(committer, new RemoteLoggerOptions { BatchSize = 100, FlushInterval = Never, DisposeTimeout = TimeSpan.FromMilliseconds(200) });
+                logger.CommitLogEvent(Event("stuck"));
+                logger.CommitLogEvent(Event("also stuck"));
+                Stopwatch watch = Stopwatch.StartNew();
+                logger.Dispose();
+                watch.Stop();
+                return new HangOutcome(watch.Elapsed, committer.Attempts.Count, logger.DroppedBufferedEventCount, logger.BufferedEventCount);
+            })
+            .TheTest
+            .ShouldPass<HangOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the send was tried", outcome.Attempts >= 1);
+                because.ItsTrue($"dispose returns soon after the timeout although the store ignores it ({outcome.Elapsed.TotalMilliseconds:0} ms)", outcome.Elapsed < TimeSpan.FromSeconds(5));
+                because.ItsTrue($"the batch it still holds is counted as dropped ({outcome.Dropped})", outcome.Dropped == 2 && outcome.Buffered == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void IgnoreEventsLoggedAfterDispose()
+    {
+        When.A<RecordingCommitter>("is disposed, then logged to through AddEntry and CommitLogEvent",
+            () => new RecordingCommitter(),
+            committer =>
+            {
+                BatchCommittingLogger logger = new BatchCommittingLogger(committer, new RemoteLoggerOptions { BatchSize = 1, FlushInterval = TimeSpan.FromMilliseconds(50) });
+                logger.Dispose();
+                int attemptsAtDispose = committer.Attempts.Count;
+                logger.AddEntry("late");
+                logger.CommitLogEvent(Event("later"));
+                Thread.Sleep(300);
+                return new LateOutcome(logger.BufferedEventCount, committer.Attempts.Count - attemptsAtDispose);
+            })
+            .TheTest
+            .ShouldPass<LateOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("nothing logged after dispose is buffered", outcome.Buffered == 0);
+                because.ItsTrue("or sent", outcome.SendsAfterDispose == 0);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepABatchWhoseFlushWasCancelled()
+    {
+        When.A<RecordingCommitter>("hangs until a flush is cancelled after 100 ms, then recovers",
+            () => new RecordingCommitter { Hang = true },
+            committer =>
+            {
+                using (BatchCommittingLogger logger = new BatchCommittingLogger(committer, new RemoteLoggerOptions { BatchSize = 100, FlushInterval = Never }))
+                {
+                    logger.CommitLogEvent(Event("first"));
+                    logger.CommitLogEvent(Event("second"));
+                    bool cancelled;
+                    using (CancellationTokenSource cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
+                    {
+                        cancelled = Throws<OperationCanceledException>(() => logger.FlushAsync(cancel.Token).GetAwaiter().GetResult());
+                    }
+                    int bufferedAfterCancel = logger.BufferedEventCount;
+                    committer.Hang = false;
+                    logger.CommitLogEvent(Event("third"));
+                    logger.FlushAsync().GetAwaiter().GetResult();
+                    return new CancelOutcome(cancelled, bufferedAfterCancel, string.Join("|", committer.Accepted.Select(Messages)), logger.DroppedBufferedEventCount);
+                }
+            })
+            .TheTest
+            .ShouldPass<CancelOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the cancelled flush throws", outcome.Cancelled);
+                because.ItsTrue("the interrupted batch goes back to the buffer", outcome.BufferedAfterCancel == 2);
+                because.ItsTrue("and is sent first, ahead of what was logged since", outcome.Sent == "first,second,third");
+                because.ItsTrue("nothing is dropped", outcome.Dropped == 0);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -308,6 +395,19 @@ public class RemoteLoggerShould
         return condition();
     }
 
+    private static bool Throws<TException>(Action call) where TException : Exception
+    {
+        try
+        {
+            call();
+            return false;
+        }
+        catch (TException)
+        {
+            return true;
+        }
+    }
+
     private static bool Refuses(RemoteLoggerOptions options)
     {
         try
@@ -346,7 +446,8 @@ public class RemoteLoggerShould
         public ConcurrentQueue<LogEventBatch> Accepted { get; } = new ConcurrentQueue<LogEventBatch>();
         public int FailuresBeforeSuccess { get; set; }
         public bool HoldFirstSend { get; init; }
-        public bool Hang { get; init; }
+        public bool Hang { get; set; }
+        public bool HangIgnoringCancellation { get; set; }
         public TaskCompletionSource<bool> FirstSendStarted { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<bool> ReleaseFirstSend { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -356,6 +457,10 @@ public class RemoteLoggerShould
             if (Hang)
             {
                 await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            }
+            if (HangIgnoringCancellation)
+            {
+                await Task.Delay(TimeSpan.FromMinutes(1)).ConfigureAwait(false);
             }
             if (HoldFirstSend && Interlocked.Increment(ref _sends) == 1)
             {
@@ -377,6 +482,8 @@ public class RemoteLoggerShould
     private sealed record RetryOutcome(int Attempts, int DistinctIds, int Accepted, long SentBatches, long DroppedBatches, int DroppedEvents);
     private sealed record DropOutcome(int AttemptsWhileDown, int Reports, int ReportedAttempts, string LastFailure, string ReportedMessages, long DroppedBatches, int BufferedAfterDrop, string SentAfterRecovery);
     private sealed record DisposeOutcome(int EventsSent, int Batches);
-    private sealed record HangOutcome(TimeSpan Elapsed, int Attempts);
+    private sealed record HangOutcome(TimeSpan Elapsed, int Attempts, long Dropped, int Buffered);
+    private sealed record LateOutcome(int Buffered, int SendsAfterDispose);
+    private sealed record CancelOutcome(bool Cancelled, int BufferedAfterCancel, string Sent, long Dropped);
     private sealed record SettingsOutcome(bool ZeroBatch, bool SmallBuffer, bool ZeroAttempts, bool ZeroInterval, bool NegativeBackoff, bool Defaults, bool NullCommitter);
 }

@@ -35,13 +35,19 @@ namespace Bam.Logging
         private readonly CancellationTokenSource _stopWaiting = new CancellationTokenSource();
         private readonly CancellationTokenSource _stopSending = new CancellationTokenSource();
         private readonly RemoteLoggerOptions _options;
-        private readonly Task _sendLoop;
+        private readonly object _sendLoopLock = new object();
+        private Task? _sendLoop;
         private long _droppedBufferedEventCount;
         private long _sentBatchCount;
         private long _droppedBatchCount;
         private int _disposed;
+        private int _inFlightEvents;
+        private int _commitsClosed;
 
-        /// <summary>Creates the logger and starts its send loop.</summary>
+        /// <summary>
+        /// Creates the logger. Its send loop starts with the first event, so it never runs before a subclass's
+        /// constructor has finished.
+        /// </summary>
         /// <param name="options">The settings; null takes the defaults.</param>
         /// <exception cref="ArgumentOutOfRangeException">A setting is out of range (see <see cref="RemoteLoggerOptions.Validate"/>).</exception>
         protected RemoteLogger(RemoteLoggerOptions? options = null)
@@ -59,7 +65,6 @@ namespace Bam.Logging
                 throw;
             }
             _options = resolved;
-            _sendLoop = Task.Run(SendLoopAsync);
         }
 
         /// <summary>Occurs when a batch is dropped after its last attempt failed.</summary>
@@ -80,7 +85,10 @@ namespace Bam.Logging
             }
         }
 
-        /// <summary>Gets the number of events dropped from the buffer to make room for newer ones.</summary>
+        /// <summary>
+        /// Gets the number of events dropped from the buffer: to make room for newer ones, or because dispose timed out
+        /// before they could be sent.
+        /// </summary>
         public long DroppedBufferedEventCount => Interlocked.Read(ref _droppedBufferedEventCount);
 
         /// <summary>Gets the number of batches the store accepted.</summary>
@@ -105,7 +113,8 @@ namespace Bam.Logging
         /// <param name="logEvent">The event.</param>
         public override void CommitLogEvent(LogEvent logEvent)
         {
-            if (logEvent == null)
+            // Closed once dispose has moved everything queued before it into the buffer.
+            if (logEvent == null || Volatile.Read(ref _commitsClosed) == 1)
             {
                 return;
             }
@@ -122,6 +131,7 @@ namespace Bam.Logging
                 batchWaiting = _buffer.Count >= _options.BatchSize;
             }
 
+            EnsureSendLoop();
             if (batchWaiting)
             {
                 Wake();
@@ -164,24 +174,68 @@ namespace Bam.Logging
             }
 
             BlockUntilEventQueueIsEmpty();
-            _stopSending.CancelAfter(_options.DisposeTimeout);
-            _stopWaiting.Cancel();
+            Volatile.Write(ref _commitsClosed, 1);
+            Task? sendLoop;
+            lock (_sendLoopLock)
+            {
+                _stopWaiting.Cancel();
+                sendLoop = _sendLoop;
+            }
+
+            // The final drain runs on the thread pool and dispose waits for it at most DisposeTimeout, so neither the
+            // caller's synchronization context nor a store that ignores cancellation can hold dispose past it.
+            CancellationToken stopSending = _stopSending.Token;
+            Task drain = Task.Run(async () =>
+            {
+                if (sendLoop != null)
+                {
+                    await sendLoop.ConfigureAwait(false);
+                }
+                await SendBufferedAsync(stopSending).ConfigureAwait(false);
+            });
+
+            bool finished;
             try
             {
-                _sendLoop.GetAwaiter().GetResult();
-                SendBufferedAsync(_stopSending.Token).GetAwaiter().GetResult();
+                finished = drain.Wait(_options.DisposeTimeout);
             }
-            catch (OperationCanceledException)
+            catch (AggregateException ex)
             {
-                Trace.WriteLine($"{GetType().Name}: dispose timed out with {BufferedEventCount} events unsent.");
+                finished = true;
+                Trace.WriteLine($"{GetType().Name}: exception sending buffered events on dispose: {ex.GetBaseException().Message}");
             }
-            catch (Exception ex)
+
+            if (!finished)
             {
-                Trace.WriteLine($"{GetType().Name}: exception sending buffered events on dispose: {ex.Message}");
+                _stopSending.Cancel();
+                // A store that honours cancellation hands its batch back to the buffer; one that doesn't still holds it,
+                // so it's counted here. Either way, everything not sent is counted as dropped rather than lost silently.
+                int inFlight = Interlocked.Exchange(ref _inFlightEvents, 0);
+                Interlocked.Add(ref _droppedBufferedEventCount, inFlight);
+                int unsent = DropBuffered() + inFlight;
+                Trace.WriteLine($"{GetType().Name}: dispose timed out; {unsent} events unsent were dropped.");
             }
+
             StopLoggingThread();
-            _stopWaiting.Dispose();
-            _stopSending.Dispose();
+            if (finished)
+            {
+                // A drain still running after the timeout keeps using these, so they're only disposed when it ended.
+                _stopWaiting.Dispose();
+                _stopSending.Dispose();
+            }
+        }
+
+        /// <summary>Queues the event for the commit thread, unless the logger has been disposed.</summary>
+        /// <param name="logEvent">The event.</param>
+        protected override void QueueLogEvent(LogEvent logEvent)
+        {
+            // Without this, logging after dispose would start the commit thread again.
+            if (Volatile.Read(ref _disposed) == 1)
+            {
+                return;
+            }
+
+            base.QueueLogEvent(logEvent);
         }
 
         /// <summary>Raises <see cref="BatchDropped"/>; a handler that throws is reported through <see cref="Trace"/>.</summary>
@@ -210,6 +264,56 @@ namespace Bam.Logging
             catch (SemaphoreFullException)
             {
                 // Another event woke the loop between the check and the release; one wake is enough.
+            }
+        }
+
+        private void EnsureSendLoop()
+        {
+            if (Volatile.Read(ref _sendLoop) != null)
+            {
+                return;
+            }
+
+            lock (_sendLoopLock)
+            {
+                if (_sendLoop == null && !_stopWaiting.IsCancellationRequested)
+                {
+                    _sendLoop = Task.Run(SendLoopAsync);
+                }
+            }
+        }
+
+        private int DropBuffered()
+        {
+            lock (_bufferLock)
+            {
+                int count = _buffer.Count;
+                _buffer.Clear();
+                Interlocked.Add(ref _droppedBufferedEventCount, count);
+                return count;
+            }
+        }
+
+        // Puts a batch that was taken but not delivered back at the front of the buffer, ahead of anything logged since,
+        // so a cancelled send loses nothing. When that overfills the buffer the oldest events go, as for any overflow.
+        private void Requeue(LogEvent[] events)
+        {
+            lock (_bufferLock)
+            {
+                List<LogEvent> merged = new List<LogEvent>(events.Length + _buffer.Count);
+                merged.AddRange(events);
+                merged.AddRange(_buffer);
+                int overflow = merged.Count - _options.MaxBufferedEvents;
+                int skip = overflow > 0 ? overflow : 0;
+                _buffer.Clear();
+                for (int i = skip; i < merged.Count; i++)
+                {
+                    _buffer.Enqueue(merged[i]);
+                }
+                if (skip > 0)
+                {
+                    Interlocked.Add(ref _droppedBufferedEventCount, skip);
+                }
             }
         }
 
@@ -251,7 +355,21 @@ namespace Bam.Logging
                 while (events.Length > 0)
                 {
                     LogEventBatch batch = LogEventBatch.Create(ApplicationName, ProcessInfo.ApplicationVersion, Environment.MachineName, events);
-                    await SendWithRetriesAsync(batch, cancellationToken).ConfigureAwait(false);
+                    Volatile.Write(ref _inFlightEvents, events.Length);
+                    try
+                    {
+                        await SendWithRetriesAsync(batch, cancellationToken).ConfigureAwait(false);
+                        Volatile.Write(ref _inFlightEvents, 0);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Dispose already counted the batch as dropped if it gave up waiting for it.
+                        if (Interlocked.Exchange(ref _inFlightEvents, 0) > 0)
+                        {
+                            Requeue(events);
+                        }
+                        throw;
+                    }
                     events = TakeBatch();
                 }
             }
