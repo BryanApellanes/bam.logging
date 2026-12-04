@@ -1,0 +1,312 @@
+using System.Diagnostics;
+
+namespace Bam.Logging
+{
+    /// <summary>
+    /// A <see cref="Logger"/> that forwards its events to a remote store in batches (bam.logging#3). Events wait in a
+    /// bounded buffer and are sent as a <see cref="LogEventBatch"/> when a full batch is waiting or the flush interval
+    /// passes. A batch that fails is sent again, with backoff and the same <see cref="LogEventBatch.BatchId"/>, until
+    /// <see cref="RemoteLoggerOptions.MaxAttempts"/> is used up; then it is dropped and reported through
+    /// <see cref="BatchDropped"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Subclasses supply the transport in <see cref="CommitBatchAsync"/>; <see cref="BatchCommittingLogger"/> supplies it
+    /// from an <see cref="ILogEventBatchCommitter"/>.
+    /// </para>
+    /// <para>
+    /// The logger never logs into itself: a failed or dropped batch is reported through <see cref="BatchDropped"/> and
+    /// <see cref="Trace"/>, never as a new event in its own buffer, so a store that is down can't feed its own failures
+    /// back into the queue. <see cref="Logger.ErrorEventOccurred"/> is not used for this: it is raised only by
+    /// <see cref="Logger"/> for entries added to the log, and a handler that logs back into this logger would loop.
+    /// </para>
+    /// <para>
+    /// When the buffer is full the oldest event is dropped for the newest and counted in
+    /// <see cref="DroppedBufferedEventCount"/>. Disposing sends what is still buffered, for at most
+    /// <see cref="RemoteLoggerOptions.DisposeTimeout"/>.
+    /// </para>
+    /// </remarks>
+    public abstract class RemoteLogger : Logger, IDisposable
+    {
+        private readonly object _bufferLock = new object();
+        private readonly Queue<LogEvent> _buffer = new Queue<LogEvent>();
+        private readonly SemaphoreSlim _sendGate = new SemaphoreSlim(1, 1);
+        private readonly SemaphoreSlim _wake = new SemaphoreSlim(0, 1);
+        private readonly CancellationTokenSource _stopWaiting = new CancellationTokenSource();
+        private readonly CancellationTokenSource _stopSending = new CancellationTokenSource();
+        private readonly RemoteLoggerOptions _options;
+        private readonly Task _sendLoop;
+        private long _droppedBufferedEventCount;
+        private long _sentBatchCount;
+        private long _droppedBatchCount;
+        private int _disposed;
+
+        /// <summary>Creates the logger and starts its send loop.</summary>
+        /// <param name="options">The settings; null takes the defaults.</param>
+        /// <exception cref="ArgumentOutOfRangeException">A setting is out of range (see <see cref="RemoteLoggerOptions.Validate"/>).</exception>
+        protected RemoteLogger(RemoteLoggerOptions? options = null)
+        {
+            RemoteLoggerOptions resolved = options ?? new RemoteLoggerOptions();
+            try
+            {
+                resolved.Validate();
+            }
+            catch
+            {
+                // The base constructor has already started the commit thread; don't leave it running for a logger
+                // that was never built.
+                StopLoggingThread();
+                throw;
+            }
+            _options = resolved;
+            _sendLoop = Task.Run(SendLoopAsync);
+        }
+
+        /// <summary>Occurs when a batch is dropped after its last attempt failed.</summary>
+        public event EventHandler<LogEventBatchDroppedEventArgs>? BatchDropped;
+
+        /// <summary>Gets the settings in use.</summary>
+        public RemoteLoggerOptions Options => _options;
+
+        /// <summary>Gets the number of events waiting in the buffer.</summary>
+        public int BufferedEventCount
+        {
+            get
+            {
+                lock (_bufferLock)
+                {
+                    return _buffer.Count;
+                }
+            }
+        }
+
+        /// <summary>Gets the number of events dropped from the buffer to make room for newer ones.</summary>
+        public long DroppedBufferedEventCount => Interlocked.Read(ref _droppedBufferedEventCount);
+
+        /// <summary>Gets the number of batches the store accepted.</summary>
+        public long SentBatchCount => Interlocked.Read(ref _sentBatchCount);
+
+        /// <summary>Gets the number of batches dropped after their last attempt failed.</summary>
+        public long DroppedBatchCount => Interlocked.Read(ref _droppedBatchCount);
+
+        /// <summary>
+        /// Sends one batch to the store. Completing normally means the store accepted it; throwing means it didn't, and
+        /// the logger may send the same batch again.
+        /// </summary>
+        /// <param name="batch">The batch.</param>
+        /// <param name="cancellationToken">Cancels the send when the logger is disposed past its timeout.</param>
+        /// <returns>A task that completes when the store has accepted the batch.</returns>
+        protected abstract Task CommitBatchAsync(LogEventBatch batch, CancellationToken cancellationToken);
+
+        /// <summary>
+        /// Adds the event to the buffer, dropping the oldest buffered event when the buffer is full, and wakes the send
+        /// loop when a full batch is waiting. Called by <see cref="Logger"/>'s commit thread.
+        /// </summary>
+        /// <param name="logEvent">The event.</param>
+        public override void CommitLogEvent(LogEvent logEvent)
+        {
+            if (logEvent == null)
+            {
+                return;
+            }
+
+            bool batchWaiting;
+            lock (_bufferLock)
+            {
+                if (_buffer.Count >= _options.MaxBufferedEvents)
+                {
+                    _buffer.Dequeue();
+                    Interlocked.Increment(ref _droppedBufferedEventCount);
+                }
+                _buffer.Enqueue(logEvent);
+                batchWaiting = _buffer.Count >= _options.BatchSize;
+            }
+
+            if (batchWaiting)
+            {
+                Wake();
+            }
+        }
+
+        /// <summary>
+        /// Sends everything logged so far: waits for the commit thread to move queued events into the buffer, then sends
+        /// the buffer in batches, each with its retries.
+        /// </summary>
+        /// <param name="cancellationToken">Cancels the flush.</param>
+        /// <returns>A task that completes when the buffer has been sent or dropped.</returns>
+        public async Task FlushAsync(CancellationToken cancellationToken = default)
+        {
+            BlockUntilEventQueueIsEmpty();
+            using (CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _stopSending.Token))
+            {
+                await SendBufferedAsync(linked.Token).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Stops the send loop and sends what is still buffered, for at most
+        /// <see cref="RemoteLoggerOptions.DisposeTimeout"/>, then stops the commit thread. Events logged afterwards are
+        /// not sent.
+        /// </summary>
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        /// <summary>Releases the logger.</summary>
+        /// <param name="disposing">True when called from <see cref="Dispose()"/>.</param>
+        protected virtual void Dispose(bool disposing)
+        {
+            if (!disposing || Interlocked.Exchange(ref _disposed, 1) == 1)
+            {
+                return;
+            }
+
+            BlockUntilEventQueueIsEmpty();
+            _stopSending.CancelAfter(_options.DisposeTimeout);
+            _stopWaiting.Cancel();
+            try
+            {
+                _sendLoop.GetAwaiter().GetResult();
+                SendBufferedAsync(_stopSending.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                Trace.WriteLine($"{GetType().Name}: dispose timed out with {BufferedEventCount} events unsent.");
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"{GetType().Name}: exception sending buffered events on dispose: {ex.Message}");
+            }
+            StopLoggingThread();
+            _stopWaiting.Dispose();
+            _stopSending.Dispose();
+        }
+
+        /// <summary>Raises <see cref="BatchDropped"/>; a handler that throws is reported through <see cref="Trace"/>.</summary>
+        /// <param name="args">The dropped batch.</param>
+        protected virtual void OnBatchDropped(LogEventBatchDroppedEventArgs args)
+        {
+            try
+            {
+                BatchDropped?.Invoke(this, args);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"{GetType().Name}: a BatchDropped handler threw: {ex.Message}");
+            }
+        }
+
+        private void Wake()
+        {
+            try
+            {
+                if (_wake.CurrentCount == 0)
+                {
+                    _wake.Release();
+                }
+            }
+            catch (SemaphoreFullException)
+            {
+                // Another event woke the loop between the check and the release; one wake is enough.
+            }
+        }
+
+        private async Task SendLoopAsync()
+        {
+            CancellationToken stopWaiting = _stopWaiting.Token;
+            while (!stopWaiting.IsCancellationRequested)
+            {
+                try
+                {
+                    await _wake.WaitAsync(_options.FlushInterval, stopWaiting).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await SendBufferedAsync(_stopSending.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Trace.WriteLine($"{GetType().Name}: exception in the send loop: {ex.Message}");
+                }
+            }
+        }
+
+        private async Task SendBufferedAsync(CancellationToken cancellationToken)
+        {
+            await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                LogEvent[] events = TakeBatch();
+                while (events.Length > 0)
+                {
+                    LogEventBatch batch = LogEventBatch.Create(ApplicationName, ProcessInfo.ApplicationVersion, Environment.MachineName, events);
+                    await SendWithRetriesAsync(batch, cancellationToken).ConfigureAwait(false);
+                    events = TakeBatch();
+                }
+            }
+            finally
+            {
+                _sendGate.Release();
+            }
+        }
+
+        private LogEvent[] TakeBatch()
+        {
+            lock (_bufferLock)
+            {
+                int count = Math.Min(_buffer.Count, _options.BatchSize);
+                LogEvent[] events = new LogEvent[count];
+                for (int i = 0; i < count; i++)
+                {
+                    events[i] = _buffer.Dequeue();
+                }
+                return events;
+            }
+        }
+
+        private async Task SendWithRetriesAsync(LogEventBatch batch, CancellationToken cancellationToken)
+        {
+            TimeSpan backoff = _options.InitialBackoff;
+            Exception lastException = new InvalidOperationException("The batch was never sent.");
+            for (int attempt = 1; attempt <= _options.MaxAttempts; attempt++)
+            {
+                try
+                {
+                    await CommitBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+                    Interlocked.Increment(ref _sentBatchCount);
+                    return;
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastException = ex;
+                    Trace.WriteLine($"{GetType().Name}: batch {batch.BatchId} attempt {attempt} of {_options.MaxAttempts} failed: {ex.Message}");
+                }
+
+                if (attempt < _options.MaxAttempts)
+                {
+                    await Task.Delay(backoff, cancellationToken).ConfigureAwait(false);
+                    long doubled = Math.Min(backoff.Ticks * 2, _options.MaxBackoff.Ticks);
+                    backoff = TimeSpan.FromTicks(Math.Max(doubled, 0));
+                }
+            }
+
+            Interlocked.Increment(ref _droppedBatchCount);
+            OnBatchDropped(new LogEventBatchDroppedEventArgs(batch, _options.MaxAttempts, lastException));
+        }
+    }
+}
