@@ -306,6 +306,64 @@ public class RemoteLoggerShould
     }
 
     [UnitTest]
+    public void ResendABatchTheStoreTookWithItsOwnId()
+    {
+        When.A<RecordingCommitter>("stores a batch, then stalls until the flush is cancelled, then answers",
+            () => new RecordingCommitter { StoreThenStallOnce = true },
+            committer =>
+            {
+                using (BatchCommittingLogger logger = new BatchCommittingLogger(committer, new RemoteLoggerOptions { BatchSize = 100, FlushInterval = Never }))
+                {
+                    logger.CommitLogEvent(Event("one"));
+                    logger.CommitLogEvent(Event("two"));
+                    using (CancellationTokenSource cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
+                    {
+                        Throws<OperationCanceledException>(() => logger.FlushAsync(cancel.Token).GetAwaiter().GetResult());
+                    }
+                    logger.FlushAsync().GetAwaiter().GetResult();
+                    LogEventBatch[] stored = committer.Stored.ToArray();
+                    return new StoredOutcome(stored.Length, stored.Select(b => b.BatchId).Distinct().Count(), stored.Sum(b => b.Events.Length));
+                }
+            })
+            .TheTest
+            .ShouldPass<StoredOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the store holds the batch twice ({outcome.StoredCopies})", outcome.StoredCopies == 2);
+                because.ItsTrue($"under one id, so it can tell the second is a resend ({outcome.DistinctIds})", outcome.DistinctIds == 1);
+                because.ItsTrue("and each copy is the whole batch", outcome.Events == 4);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void CountABatchCancelledAfterDisposeGaveUpAsDropped()
+    {
+        When.A<RecordingCommitter>("only sees the cancellation 400 ms in, for a logger with a 100 ms dispose timeout",
+            () => new RecordingCommitter { CancelLateAfter = TimeSpan.FromMilliseconds(400) },
+            committer =>
+            {
+                BatchCommittingLogger logger = new BatchCommittingLogger(committer, new RemoteLoggerOptions { BatchSize = 100, FlushInterval = Never, DisposeTimeout = TimeSpan.FromMilliseconds(100) });
+                logger.CommitLogEvent(Event("late one"));
+                logger.CommitLogEvent(Event("late two"));
+                logger.Dispose();
+                int bufferedAfterDispose = logger.BufferedEventCount;
+                Thread.Sleep(800);
+                return new LateCancelOutcome(bufferedAfterDispose, logger.BufferedEventCount, logger.DroppedBufferedEventCount, committer.Attempts.Count);
+            })
+            .TheTest
+            .ShouldPass<LateCancelOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the send was tried once", outcome.Attempts == 1);
+                because.ItsTrue("nothing is buffered when dispose returns", outcome.BufferedAfterDispose == 0);
+                because.ItsTrue("or after the late cancellation", outcome.BufferedLater == 0);
+                because.ItsTrue($"and the batch is counted as dropped once ({outcome.Dropped})", outcome.Dropped == 2);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void KeepABatchWhoseFlushWasCancelled()
     {
         When.A<RecordingCommitter>("hangs until a flush is cancelled after 100 ms, then recovers",
@@ -325,15 +383,18 @@ public class RemoteLoggerShould
                     committer.Hang = false;
                     logger.CommitLogEvent(Event("third"));
                     logger.FlushAsync().GetAwaiter().GetResult();
-                    return new CancelOutcome(cancelled, bufferedAfterCancel, string.Join("|", committer.Accepted.Select(Messages)), logger.DroppedBufferedEventCount);
+                    string firstAttempt = committer.Attempts.First();
+                    bool sameId = committer.Accepted.First().BatchId == firstAttempt;
+                    return new CancelOutcome(cancelled, bufferedAfterCancel, string.Join("|", committer.Accepted.Select(Messages)), logger.DroppedBufferedEventCount, sameId);
                 }
             })
             .TheTest
             .ShouldPass<CancelOutcome>((because, outcome) =>
             {
                 because.ItsTrue("the cancelled flush throws", outcome.Cancelled);
-                because.ItsTrue("the interrupted batch goes back to the buffer", outcome.BufferedAfterCancel == 2);
-                because.ItsTrue("and is sent first, ahead of what was logged since", outcome.Sent == "first,second,third");
+                because.ItsTrue("the interrupted batch is kept", outcome.BufferedAfterCancel == 2);
+                because.ItsTrue($"and is sent first and whole, ahead of what was logged since ({outcome.Sent})", outcome.Sent == "first,second|third");
+                because.ItsTrue("with the id it was first sent with", outcome.SameId);
                 because.ItsTrue("nothing is dropped", outcome.Dropped == 0);
             })
             .SoBeHappy()
@@ -448,12 +509,26 @@ public class RemoteLoggerShould
         public bool HoldFirstSend { get; init; }
         public bool Hang { get; set; }
         public bool HangIgnoringCancellation { get; set; }
+        public bool StoreThenStallOnce { get; set; }
+        public TimeSpan CancelLateAfter { get; set; }
+        public ConcurrentQueue<LogEventBatch> Stored { get; } = new ConcurrentQueue<LogEventBatch>();
         public TaskCompletionSource<bool> FirstSendStarted { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<bool> ReleaseFirstSend { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public async Task CommitBatchAsync(LogEventBatch batch, CancellationToken cancellationToken)
         {
             Attempts.Enqueue(batch.BatchId);
+            if (StoreThenStallOnce)
+            {
+                StoreThenStallOnce = false;
+                Stored.Enqueue(batch);
+                await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            }
+            if (CancelLateAfter > TimeSpan.Zero)
+            {
+                await Task.Delay(CancelLateAfter).ConfigureAwait(false);
+                throw new OperationCanceledException(cancellationToken);
+            }
             if (Hang)
             {
                 await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
@@ -472,6 +547,7 @@ public class RemoteLoggerShould
                 throw new InvalidOperationException(FailureMessage);
             }
             Accepted.Enqueue(batch);
+            Stored.Enqueue(batch);
         }
     }
 
@@ -484,6 +560,8 @@ public class RemoteLoggerShould
     private sealed record DisposeOutcome(int EventsSent, int Batches);
     private sealed record HangOutcome(TimeSpan Elapsed, int Attempts, long Dropped, int Buffered);
     private sealed record LateOutcome(int Buffered, int SendsAfterDispose);
-    private sealed record CancelOutcome(bool Cancelled, int BufferedAfterCancel, string Sent, long Dropped);
+    private sealed record CancelOutcome(bool Cancelled, int BufferedAfterCancel, string Sent, long Dropped, bool SameId);
+    private sealed record StoredOutcome(int StoredCopies, int DistinctIds, int Events);
+    private sealed record LateCancelOutcome(int BufferedAfterDispose, int BufferedLater, long Dropped, int Attempts);
     private sealed record SettingsOutcome(bool ZeroBatch, bool SmallBuffer, bool ZeroAttempts, bool ZeroInterval, bool NegativeBackoff, bool Defaults, bool NullCommitter);
 }

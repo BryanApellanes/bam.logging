@@ -25,6 +25,12 @@ namespace Bam.Logging
     /// <see cref="DroppedBufferedEventCount"/>. Disposing sends what is still buffered, for at most
     /// <see cref="RemoteLoggerOptions.DisposeTimeout"/>.
     /// </para>
+    /// <para>
+    /// A batch whose send was cancelled is kept whole and sent first next time, with the same
+    /// <see cref="LogEventBatch.BatchId"/>, so a store that accepted it before the cancellation can recognize the resend.
+    /// While it waits it counts in <see cref="BufferedEventCount"/>, and can hold the buffer up to one batch over
+    /// <see cref="RemoteLoggerOptions.MaxBufferedEvents"/>.
+    /// </para>
     /// </remarks>
     public abstract class RemoteLogger : Logger, IDisposable
     {
@@ -41,8 +47,13 @@ namespace Bam.Logging
         private long _sentBatchCount;
         private long _droppedBatchCount;
         private int _disposed;
-        private int _inFlightEvents;
         private int _commitsClosed;
+
+        // Guarded by _bufferLock: the batch being sent, a cancelled batch waiting to be sent again, and whether dispose
+        // gave up waiting (after which nothing is buffered again and a late cancellation counts its batch as dropped).
+        private LogEventBatch? _inFlightBatch;
+        private LogEventBatch? _pendingBatch;
+        private bool _gaveUp;
 
         /// <summary>
         /// Creates the logger. Its send loop starts with the first event, so it never runs before a subclass's
@@ -80,7 +91,7 @@ namespace Bam.Logging
             {
                 lock (_bufferLock)
                 {
-                    return _buffer.Count;
+                    return _buffer.Count + (_pendingBatch?.Events.Length ?? 0);
                 }
             }
         }
@@ -207,12 +218,10 @@ namespace Bam.Logging
 
             if (!finished)
             {
+                // Giving up and counting happen under the buffer lock, so a send cancelled after this point finds _gaveUp
+                // set and drops its batch instead of keeping it: every unsent event is counted once and none is kept.
+                int unsent = GiveUp();
                 _stopSending.Cancel();
-                // A store that honours cancellation hands its batch back to the buffer; one that doesn't still holds it,
-                // so it's counted here. Either way, everything not sent is counted as dropped rather than lost silently.
-                int inFlight = Interlocked.Exchange(ref _inFlightEvents, 0);
-                Interlocked.Add(ref _droppedBufferedEventCount, inFlight);
-                int unsent = DropBuffered() + inFlight;
                 Trace.WriteLine($"{GetType().Name}: dispose timed out; {unsent} events unsent were dropped.");
             }
 
@@ -283,36 +292,47 @@ namespace Bam.Logging
             }
         }
 
-        private int DropBuffered()
+        // Counts everything not sent (the buffer, a waiting batch, and the batch in flight, which a store that ignores
+        // cancellation may still be holding) as dropped, and stops anything being buffered again.
+        private int GiveUp()
         {
             lock (_bufferLock)
             {
-                int count = _buffer.Count;
+                _gaveUp = true;
+                int count = _buffer.Count + (_pendingBatch?.Events.Length ?? 0) + (_inFlightBatch?.Events.Length ?? 0);
                 _buffer.Clear();
+                _pendingBatch = null;
+                _inFlightBatch = null;
                 Interlocked.Add(ref _droppedBufferedEventCount, count);
                 return count;
             }
         }
 
-        // Puts a batch that was taken but not delivered back at the front of the buffer, ahead of anything logged since,
-        // so a cancelled send loses nothing. When that overfills the buffer the oldest events go, as for any overflow.
-        private void Requeue(LogEvent[] events)
+        // Keeps a batch that was taken but not delivered, to be sent first and whole next time, unless dispose already
+        // gave up and counted it.
+        private void KeepCancelled(LogEventBatch batch)
         {
             lock (_bufferLock)
             {
-                List<LogEvent> merged = new List<LogEvent>(events.Length + _buffer.Count);
-                merged.AddRange(events);
-                merged.AddRange(_buffer);
-                int overflow = merged.Count - _options.MaxBufferedEvents;
-                int skip = overflow > 0 ? overflow : 0;
-                _buffer.Clear();
-                for (int i = skip; i < merged.Count; i++)
+                if (ReferenceEquals(_inFlightBatch, batch))
                 {
-                    _buffer.Enqueue(merged[i]);
+                    _inFlightBatch = null;
                 }
-                if (skip > 0)
+
+                if (!_gaveUp)
                 {
-                    Interlocked.Add(ref _droppedBufferedEventCount, skip);
+                    _pendingBatch = batch;
+                }
+            }
+        }
+
+        private void Delivered(LogEventBatch batch)
+        {
+            lock (_bufferLock)
+            {
+                if (ReferenceEquals(_inFlightBatch, batch))
+                {
+                    _inFlightBatch = null;
                 }
             }
         }
@@ -351,26 +371,21 @@ namespace Bam.Logging
             await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                LogEvent[] events = TakeBatch();
-                while (events.Length > 0)
+                LogEventBatch? batch = TakeBatch();
+                while (batch != null)
                 {
-                    LogEventBatch batch = LogEventBatch.Create(ApplicationName, ProcessInfo.ApplicationVersion, Environment.MachineName, events);
-                    Volatile.Write(ref _inFlightEvents, events.Length);
                     try
                     {
                         await SendWithRetriesAsync(batch, cancellationToken).ConfigureAwait(false);
-                        Volatile.Write(ref _inFlightEvents, 0);
                     }
                     catch (OperationCanceledException)
                     {
-                        // Dispose already counted the batch as dropped if it gave up waiting for it.
-                        if (Interlocked.Exchange(ref _inFlightEvents, 0) > 0)
-                        {
-                            Requeue(events);
-                        }
+                        KeepCancelled(batch);
                         throw;
                     }
-                    events = TakeBatch();
+
+                    Delivered(batch);
+                    batch = TakeBatch();
                 }
             }
             finally
@@ -379,17 +394,38 @@ namespace Bam.Logging
             }
         }
 
-        private LogEvent[] TakeBatch()
+        // Takes the batch to send next, marking it in flight: a cancelled batch first, as it was, else a new batch from
+        // the buffer. Null when there is nothing to send, or dispose gave up.
+        private LogEventBatch? TakeBatch()
         {
             lock (_bufferLock)
             {
-                int count = Math.Min(_buffer.Count, _options.BatchSize);
-                LogEvent[] events = new LogEvent[count];
-                for (int i = 0; i < count; i++)
+                if (_gaveUp)
                 {
-                    events[i] = _buffer.Dequeue();
+                    return null;
                 }
-                return events;
+
+                LogEventBatch? batch = _pendingBatch;
+                _pendingBatch = null;
+                if (batch == null)
+                {
+                    int count = Math.Min(_buffer.Count, _options.BatchSize);
+                    if (count == 0)
+                    {
+                        return null;
+                    }
+
+                    LogEvent[] events = new LogEvent[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        events[i] = _buffer.Dequeue();
+                    }
+
+                    batch = LogEventBatch.Create(ApplicationName, ProcessInfo.ApplicationVersion, Environment.MachineName, events);
+                }
+
+                _inFlightBatch = batch;
+                return batch;
             }
         }
 
