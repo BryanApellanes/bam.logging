@@ -442,9 +442,9 @@ public class RemoteLoggerShould
                 RefusesNullCommitter(),
                 Refuses(new RemoteLoggerOptions { FlushInterval = TimeSpan.FromDays(30) }),
                 Refuses(new RemoteLoggerOptions { DisposeTimeout = TimeSpan.FromDays(30) }),
-                Refuses(new RemoteLoggerOptions { InitialBackoff = TimeSpan.FromDays(30), MaxBackoff = TimeSpan.FromDays(30) }),
+                Refuses(new RemoteLoggerOptions { InitialBackoff = TimeSpan.FromDays(30) }),
                 Refuses(new RemoteLoggerOptions { MaxBackoff = TimeSpan.FromDays(30) }),
-                Refuses(new RemoteLoggerOptions { FlushInterval = RemoteLoggerOptions.LongestWait, DisposeTimeout = RemoteLoggerOptions.LongestWait, MaxBackoff = RemoteLoggerOptions.LongestWait })))
+                Refuses(new RemoteLoggerOptions { FlushInterval = RemoteLoggerOptions.LongestWait, DisposeTimeout = RemoteLoggerOptions.LongestWait, InitialBackoff = RemoteLoggerOptions.LongestWait, MaxBackoff = RemoteLoggerOptions.LongestWait })))
             .TheTest
             .ShouldPass<SettingsOutcome>((because, outcome) =>
             {
