@@ -306,7 +306,7 @@ public class RemoteLoggerShould
     }
 
     [UnitTest]
-    public void ResendABatchTheStoreTookWithItsOwnId()
+    public void ResendACancelledBatchWithItsOriginalId()
     {
         When.A<RecordingCommitter>("stores a batch, then stalls until the flush is cancelled, then answers",
             () => new RecordingCommitter { StoreThenStallOnce = true },
@@ -402,6 +402,32 @@ public class RemoteLoggerShould
     }
 
     [UnitTest]
+    public void CountABatchOnceWhenTheStoreAnswersAfterDisposeGaveUp()
+    {
+        When.A<RemoteLoggerShould>("has a store answer 400 ms in, once accepting and once failing, for loggers with a 100 ms dispose timeout",
+            () => this,
+            _ =>
+            {
+                LateAnswer accepted = LateAnswerTo(new RecordingCommitter { AnswerLateAfter = TimeSpan.FromMilliseconds(400) });
+                LateAnswer failed = LateAnswerTo(new RecordingCommitter { AnswerLateAfter = TimeSpan.FromMilliseconds(400), LateAnswerFails = true });
+                return new LateAnswerOutcome(accepted, failed);
+            })
+            .TheTest
+            .ShouldPass<LateAnswerOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the late success reached the store ({outcome.Accepted.StoreAccepted})", outcome.Accepted.StoreAccepted == 1);
+                because.ItsTrue($"its events are counted dropped once, when dispose gave up ({outcome.Accepted.DroppedEvents})", outcome.Accepted.DroppedEvents == 2);
+                because.ItsTrue($"and not counted sent as well ({outcome.Accepted.SentBatches})", outcome.Accepted.SentBatches == 0);
+                because.ItsTrue($"the late failure is not counted as a dropped batch again ({outcome.Failed.DroppedBatches})", outcome.Failed.DroppedBatches == 0);
+                because.ItsTrue($"or reported through BatchDropped ({outcome.Failed.Reports})", outcome.Failed.Reports == 0);
+                because.ItsTrue($"its events stay counted once ({outcome.Failed.DroppedEvents})", outcome.Failed.DroppedEvents == 2 && outcome.Failed.SentBatches == 0);
+                because.ItsTrue("both answers came after dispose had returned", outcome.Accepted.AnsweredAfterDispose && outcome.Failed.AnsweredAfterDispose);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void RefuseSettingsThatCannotWork()
     {
         When.A<RemoteLoggerShould>("validates a zero batch size, a buffer smaller than a batch, zero attempts and a zero interval",
@@ -413,7 +439,12 @@ public class RemoteLoggerShould
                 Refuses(new RemoteLoggerOptions { FlushInterval = TimeSpan.Zero }),
                 Refuses(new RemoteLoggerOptions { InitialBackoff = TimeSpan.FromSeconds(-1) }),
                 Refuses(new RemoteLoggerOptions()),
-                RefusesNullCommitter()))
+                RefusesNullCommitter(),
+                Refuses(new RemoteLoggerOptions { FlushInterval = TimeSpan.FromDays(30) }),
+                Refuses(new RemoteLoggerOptions { DisposeTimeout = TimeSpan.FromDays(30) }),
+                Refuses(new RemoteLoggerOptions { InitialBackoff = TimeSpan.FromDays(30) }),
+                Refuses(new RemoteLoggerOptions { MaxBackoff = TimeSpan.FromDays(30) }),
+                Refuses(new RemoteLoggerOptions { FlushInterval = RemoteLoggerOptions.LongestWait, DisposeTimeout = RemoteLoggerOptions.LongestWait, InitialBackoff = RemoteLoggerOptions.LongestWait, MaxBackoff = RemoteLoggerOptions.LongestWait })))
             .TheTest
             .ShouldPass<SettingsOutcome>((because, outcome) =>
             {
@@ -424,9 +455,28 @@ public class RemoteLoggerShould
                 because.ItsTrue("a negative backoff is refused", outcome.NegativeBackoff);
                 because.ItsTrue("the defaults are accepted", !outcome.Defaults);
                 because.ItsTrue("a null committer is refused", outcome.NullCommitter);
+                because.ItsTrue("a flush interval past int.MaxValue milliseconds is refused at construction", outcome.HugeInterval);
+                because.ItsTrue("so is such a dispose timeout", outcome.HugeDisposeTimeout);
+                because.ItsTrue("and such a first backoff", outcome.HugeInitialBackoff);
+                because.ItsTrue("and such a longest backoff", outcome.HugeMaxBackoff);
+                because.ItsTrue("the longest wait itself is accepted", !outcome.LongestAccepted);
             })
             .SoBeHappy()
             .UnlessItFailed();
+    }
+
+    private static LateAnswer LateAnswerTo(RecordingCommitter committer)
+    {
+        BatchCommittingLogger logger = new BatchCommittingLogger(committer, new RemoteLoggerOptions { BatchSize = 100, FlushInterval = Never, MaxAttempts = 1, DisposeTimeout = TimeSpan.FromMilliseconds(100) });
+        int reports = 0;
+        logger.BatchDropped += (_, _) => Interlocked.Increment(ref reports);
+        logger.CommitLogEvent(Event("late one"));
+        logger.CommitLogEvent(Event("late two"));
+        logger.Dispose();
+        bool answeredAfterDispose = committer.Attempts.Count == 1 && committer.Accepted.IsEmpty;
+        // The store answers 400 ms in; wait well past it for the late answer to be settled.
+        Thread.Sleep(1000);
+        return new LateAnswer(committer.Accepted.Count, logger.SentBatchCount, logger.DroppedBatchCount, logger.DroppedBufferedEventCount, Volatile.Read(ref reports), answeredAfterDispose);
     }
 
     private static RemoteLoggerOptions Retrying(int attempts) => new RemoteLoggerOptions
@@ -511,6 +561,8 @@ public class RemoteLoggerShould
         public bool HangIgnoringCancellation { get; set; }
         public bool StoreThenStallOnce { get; set; }
         public TimeSpan CancelLateAfter { get; set; }
+        public TimeSpan AnswerLateAfter { get; set; }
+        public bool LateAnswerFails { get; set; }
         public ConcurrentQueue<LogEventBatch> Stored { get; } = new ConcurrentQueue<LogEventBatch>();
         public TaskCompletionSource<bool> FirstSendStarted { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource<bool> ReleaseFirstSend { get; } = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -523,6 +575,19 @@ public class RemoteLoggerShould
                 StoreThenStallOnce = false;
                 Stored.Enqueue(batch);
                 await Task.Delay(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+            }
+            if (AnswerLateAfter > TimeSpan.Zero)
+            {
+                // Answers once the time is up, whatever the cancellation says, as a store that already had the batch would.
+                await Task.Delay(AnswerLateAfter).ConfigureAwait(false);
+                if (LateAnswerFails)
+                {
+                    throw new InvalidOperationException(FailureMessage);
+                }
+
+                Accepted.Enqueue(batch);
+                Stored.Enqueue(batch);
+                return;
             }
             if (CancelLateAfter > TimeSpan.Zero)
             {
@@ -563,5 +628,8 @@ public class RemoteLoggerShould
     private sealed record CancelOutcome(bool Cancelled, int BufferedAfterCancel, string Sent, long Dropped, bool SameId);
     private sealed record StoredOutcome(int StoredCopies, int DistinctIds, int Events);
     private sealed record LateCancelOutcome(int BufferedAfterDispose, int BufferedLater, long Dropped, int Attempts);
-    private sealed record SettingsOutcome(bool ZeroBatch, bool SmallBuffer, bool ZeroAttempts, bool ZeroInterval, bool NegativeBackoff, bool Defaults, bool NullCommitter);
+    private sealed record SettingsOutcome(bool ZeroBatch, bool SmallBuffer, bool ZeroAttempts, bool ZeroInterval, bool NegativeBackoff, bool Defaults, bool NullCommitter,
+        bool HugeInterval, bool HugeDisposeTimeout, bool HugeInitialBackoff, bool HugeMaxBackoff, bool LongestAccepted);
+    private sealed record LateAnswer(int StoreAccepted, long SentBatches, long DroppedBatches, long DroppedEvents, int Reports, bool AnsweredAfterDispose);
+    private sealed record LateAnswerOutcome(LateAnswer Accepted, LateAnswer Failed);
 }

@@ -35,7 +35,8 @@ namespace Bam.Logging
 
         /// <summary>
         /// Throws when a setting is out of range: a batch size or buffer below one, a buffer smaller than a batch, fewer
-        /// than one attempt, a flush interval that isn't positive, or a negative backoff.
+        /// than one attempt, a flush interval that isn't positive, a negative backoff or dispose timeout, or any time past
+        /// <see cref="LongestWait"/>.
         /// </summary>
         /// <exception cref="ArgumentOutOfRangeException">A setting is out of range.</exception>
         public void Validate()
@@ -63,6 +64,24 @@ namespace Bam.Logging
             if (DisposeTimeout < TimeSpan.Zero)
             {
                 throw new ArgumentOutOfRangeException(nameof(DisposeTimeout), DisposeTimeout, "The dispose timeout cannot be negative.");
+            }
+
+            // Task.Wait, SemaphoreSlim.WaitAsync and Task.Delay take at most int.MaxValue milliseconds; a longer time would
+            // throw there, long after construction, so it is refused here.
+            ThrowIfPastLongestWait(FlushInterval, nameof(FlushInterval));
+            ThrowIfPastLongestWait(InitialBackoff, nameof(InitialBackoff));
+            ThrowIfPastLongestWait(MaxBackoff, nameof(MaxBackoff));
+            ThrowIfPastLongestWait(DisposeTimeout, nameof(DisposeTimeout));
+        }
+
+        /// <summary>The longest time any setting may be: <see cref="int.MaxValue"/> milliseconds, about 24.8 days.</summary>
+        public static TimeSpan LongestWait { get; } = TimeSpan.FromMilliseconds(int.MaxValue);
+
+        private static void ThrowIfPastLongestWait(TimeSpan value, string name)
+        {
+            if (value > LongestWait)
+            {
+                throw new ArgumentOutOfRangeException(name, value, $"{name} can be at most {LongestWait} ({int.MaxValue} milliseconds).");
             }
         }
     }

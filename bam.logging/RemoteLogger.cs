@@ -24,7 +24,9 @@ namespace Bam.Logging
     /// When the buffer is full the oldest event is dropped for the newest and counted in
     /// <see cref="DroppedBufferedEventCount"/>. Disposing sends what is still buffered, for at most
     /// <see cref="RemoteLoggerOptions.DisposeTimeout"/>. A logger still undisposed when the process exits is disposed
-    /// then (bam.logging#16).
+    /// then (bam.logging#16). When dispose gives up, everything unsent, the batch in flight included, is counted in
+    /// <see cref="DroppedBufferedEventCount"/> once; an answer the store gives that batch later counts nothing more, in
+    /// <see cref="SentBatchCount"/>, <see cref="DroppedBatchCount"/> or <see cref="BatchDropped"/> (bam.logging#15).
     /// </para>
     /// <para>
     /// A batch whose send was cancelled is kept whole and sent first next time, with the same
@@ -239,8 +241,13 @@ namespace Bam.Logging
 
             if (!finished)
             {
-                // Giving up and counting happen under the buffer lock, so a send cancelled after this point finds _gaveUp
-                // set and drops its batch instead of keeping it: every unsent event is counted once and none is kept.
+                // Giving up and counting happen under the buffer lock, so a send that ends after this point finds _gaveUp
+                // set: a cancelled one drops its batch instead of keeping it, and a late answer, success or failure,
+                // counts nothing (Settle), so every unsent event is counted once and none is kept.
+                // GiveUp comes before the Cancel so that every send that sees the cancellation already finds _gaveUp set
+                // and drops its batch where it is. Swapped, a send cancelled between the two would park its batch in
+                // _pendingBatch to be sent again later, and only GiveUp running next would sweep it up and count it;
+                // anything added between these two lines would see a batch kept after dispose gave up.
                 int unsent = GiveUp();
                 _stopSending.Cancel();
                 Trace.WriteLine($"{GetType().Name}: dispose timed out; {unsent} events unsent were dropped.");
@@ -347,7 +354,11 @@ namespace Bam.Logging
             }
         }
 
-        private void Delivered(LogEventBatch batch)
+        // Ends a batch's send, sent or dropped: takes it out of flight and says whether this send may count it. False when
+        // dispose gave up while the batch was in flight: GiveUp already counted its events as dropped, so a late answer,
+        // success or failure, counts nothing more (bam.logging#15). Both happen under the buffer lock, so GiveUp either
+        // runs first and counts the batch, or runs after and no longer finds it in flight.
+        private bool Settle(LogEventBatch batch)
         {
             lock (_bufferLock)
             {
@@ -355,6 +366,8 @@ namespace Bam.Logging
                 {
                     _inFlightBatch = null;
                 }
+
+                return !_gaveUp;
             }
         }
 
@@ -405,7 +418,6 @@ namespace Bam.Logging
                         throw;
                     }
 
-                    Delivered(batch);
                     batch = TakeBatch();
                 }
             }
@@ -459,7 +471,15 @@ namespace Bam.Logging
                 try
                 {
                     await CommitBatchAsync(batch, cancellationToken).ConfigureAwait(false);
-                    Interlocked.Increment(ref _sentBatchCount);
+                    if (Settle(batch))
+                    {
+                        Interlocked.Increment(ref _sentBatchCount);
+                    }
+                    else
+                    {
+                        Trace.WriteLine($"{GetType().Name}: batch {batch.BatchId} was accepted after dispose gave up on it; it stays counted as dropped.");
+                    }
+
                     return;
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -478,6 +498,13 @@ namespace Bam.Logging
                     long doubled = Math.Min(backoff.Ticks * 2, _options.MaxBackoff.Ticks);
                     backoff = TimeSpan.FromTicks(Math.Max(doubled, 0));
                 }
+            }
+
+            if (!Settle(batch))
+            {
+                // Dispose gave up on this batch and counted its events already; it isn't reported a second time.
+                Trace.WriteLine($"{GetType().Name}: batch {batch.BatchId} failed after dispose gave up on it; it stays counted as dropped.");
+                return;
             }
 
             Interlocked.Increment(ref _droppedBatchCount);
