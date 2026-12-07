@@ -23,7 +23,8 @@ namespace Bam.Logging
     /// <para>
     /// When the buffer is full the oldest event is dropped for the newest and counted in
     /// <see cref="DroppedBufferedEventCount"/>. Disposing sends what is still buffered, for at most
-    /// <see cref="RemoteLoggerOptions.DisposeTimeout"/>.
+    /// <see cref="RemoteLoggerOptions.DisposeTimeout"/>. A logger still undisposed when the process exits is disposed
+    /// then (bam.logging#16).
     /// </para>
     /// <para>
     /// A batch whose send was cancelled is kept whole and sent first next time, with the same
@@ -76,6 +77,26 @@ namespace Bam.Logging
                 throw;
             }
             _options = resolved;
+            // A process exit waits as long as dispose would for the buffer, up to the base class's ceiling.
+            ProcessExitFlushTimeout = resolved.DisposeTimeout > MaxProcessExitFlushTimeout ? MaxProcessExitFlushTimeout : resolved.DisposeTimeout;
+        }
+
+        /// <summary>
+        /// Disposes the logger when the process exits without having disposed it (bam.logging#16), so what is still
+        /// buffered is sent, for at most <see cref="RemoteLoggerOptions.DisposeTimeout"/>, instead of being lost with the
+        /// process. The base class's default would only hand the queue to the buffer. <see cref="Logger.ProcessExitFlushTimeout"/>
+        /// follows <see cref="RemoteLoggerOptions.DisposeTimeout"/>, capped at <see cref="Logger.MaxProcessExitFlushTimeout"/>.
+        /// </summary>
+        protected override void OnProcessExit()
+        {
+            try
+            {
+                Dispose();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"{GetType().Name}: exception sending buffered events at process exit: {ex.Message}");
+            }
         }
 
         /// <summary>Occurs when a batch is dropped after its last attempt failed.</summary>
