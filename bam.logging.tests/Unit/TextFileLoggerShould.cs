@@ -136,6 +136,49 @@ public class TextFileLoggerShould
     }
 
     [UnitTest]
+    public void KeepTheNewestFilesAcrossARestartAfterPruning()
+    {
+        When.A<LogFolder>("holds files 21 to 40 left by an earlier run, and a restarted logger with MaxFiles 20 rolls twice; then a two-run restart with MaxFiles 3",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                for (int number = 21; number <= 40; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 10);
+                }
+                TextFileLogger restarted = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxBytes = 1, MaxFiles = 20 };
+                restarted.CommitLogEvent(new LogEvent { MessageSignature = "after-restart-1" });
+                restarted.CommitLogEvent(new LogEvent { MessageSignature = "after-restart-2" });
+                restarted.StopLoggingThread();
+
+                LogFolder twoRuns = LogFolder.Create();
+                TextFileLogger first = new TextFileLogger(new StaticApplicationNameProvider(App), twoRuns.Directory) { MaxBytes = 1, MaxFiles = 3 };
+                for (int index = 1; index <= 5; index++)
+                {
+                    first.CommitLogEvent(new LogEvent { MessageSignature = $"run1-{index}" });
+                }
+                first.StopLoggingThread();
+                TextFileLogger second = new TextFileLogger(new StaticApplicationNameProvider(App), twoRuns.Directory) { MaxBytes = 1, MaxFiles = 3 };
+                second.CommitLogEvent(new LogEvent { MessageSignature = "run2-1" });
+                second.CommitLogEvent(new LogEvent { MessageSignature = "run2-2" });
+                second.StopLoggingThread();
+                string newest = System.IO.File.Exists(twoRuns.PathOf($"{App}_7.log")) ? System.IO.File.ReadAllText(twoRuns.PathOf($"{App}_7.log")) : string.Empty;
+                return new RestartOutcome(folder.Names(), twoRuns.Names(), newest);
+            })
+            .TheTest
+            .ShouldPass<RestartOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the restarted logger's two files (41 and 42) survive", outcome.AfterRestart.Contains($"{App}_41.log") && outcome.AfterRestart.Contains($"{App}_42.log"));
+                because.ItsTrue("the oldest files go instead (21 to 23)", !outcome.AfterRestart.Contains($"{App}_21.log") && !outcome.AfterRestart.Contains($"{App}_23.log") && outcome.AfterRestart.Contains($"{App}_24.log"));
+                because.ItsTrue("numbers never fill a gap below the highest", outcome.AfterRestart.All(name => int.Parse(name[(App.Length + 1)..^4]) >= 24));
+                because.ItsTrue("across two runs, the second run's files are the ones kept", outcome.TwoRuns.SequenceEqual(new[] { $"{App}_6.log", $"{App}_7.log" }));
+                because.ItsTrue("and the newest holds the last event", outcome.Newest.Contains("run2-2"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void KeepEveryFileByDefault()
     {
         When.A<LogFolder>("has five log files and no limits",
@@ -286,6 +329,8 @@ public class TextFileLoggerShould
     }
 
     private sealed record RetentionOutcome(string Current, string[] Remaining);
+
+    private sealed record RestartOutcome(string[] AfterRestart, string[] TwoRuns, string Newest);
 
     private sealed record BothLimitsOutcome(string[] CountBound, string[] BytesBound);
 

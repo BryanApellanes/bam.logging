@@ -11,6 +11,11 @@ namespace Bam.Logging
     /// <see cref="Folder"/>; a new number is used at every start and whenever the current file reaches
     /// <see cref="MaxBytes"/>. Old files are removed only when <see cref="MaxFiles"/> or <see cref="MaxTotalBytes"/> is
     /// set (bam.logging#1); by default nothing is removed.
+    /// <para>
+    /// Retention assumes one writer per application name and folder: it treats every matching file as its own, so give
+    /// each logger (each process or replica) its own folder or application name. A new file always takes one past the
+    /// highest number in the folder, so numbers keep growing across restarts and the lowest number is the oldest file.
+    /// </para>
     /// </summary>
     public class TextFileLogger: Logger
     {
@@ -63,7 +68,9 @@ namespace Bam.Logging
         /// <summary>
         /// The most log files this logger keeps in <see cref="Folder"/>, counting the one it is writing. When a new file
         /// is started, the oldest files (by file number) are removed until the count fits. Zero or less keeps every
-        /// file, which is the default.
+        /// file, which is the default. With 1, starting a file (at a roll, or the first write after a start) removes the
+        /// previous one, so no earlier log survives; use 2 or more to keep history. Assumes this logger is the folder's
+        /// only writer under its application name.
         /// </summary>
         public int MaxFiles
         {
@@ -74,7 +81,7 @@ namespace Bam.Logging
         /// <summary>
         /// The most bytes this logger's files may take in <see cref="Folder"/>, counting the one it is writing. When a
         /// new file is started, the oldest files (by file number) are removed until the total fits. Zero or less keeps
-        /// every file, which is the default.
+        /// every file, which is the default. Assumes this logger is the folder's only writer under its application name.
         /// </summary>
         public long MaxTotalBytes
         {
@@ -133,7 +140,10 @@ namespace Bam.Logging
                 }
                 lock (fileLock)
                 {
-                    _folder = value;
+                    lock (_folderLock)
+                    {
+                        _folder = value;
+                    }
                     this._fileNumber = 1;
                     _file = null;
                 }
@@ -215,6 +225,13 @@ namespace Bam.Logging
             lock (fileLock)
             {
                 string appName = ApplicationNameProvider.GetApplicationName();
+                // One past the highest number already in the folder, never a gap left by pruning: numbers must keep
+                // growing across restarts, or a restarted run's files would be the "oldest" and pruned first.
+                int highest = HighestOwnNumber(appName);
+                if (_fileNumber <= highest)
+                {
+                    _fileNumber = highest + 1;
+                }
                 string fileName = string.Format("{0}_{1}.{2}", appName, _fileNumber, FileExtension);
 
                 _file = new FileInfo(Path.Combine(Folder.FullName, fileName));
@@ -249,7 +266,7 @@ namespace Bam.Logging
                 return;
             }
 
-            Regex ownName = new Regex("^" + Regex.Escape(appName) + "_([0-9]{1,9})\\." + Regex.Escape(FileExtension) + "$", RegexOptions.CultureInvariant);
+            Regex ownName = OwnName(appName);
             List<(int Number, FileInfo File)> owned = new List<(int Number, FileInfo File)>();
             foreach (FileInfo candidate in folder.GetFiles())
             {
@@ -288,6 +305,43 @@ namespace Bam.Logging
                     System.Diagnostics.Trace.WriteLine($"Couldn't remove old log file {oldest.File.Name}: {ex.Message}");
                 }
             }
+        }
+
+        Regex? _ownName;
+        string? _ownNameKey;
+
+        /// <summary>The pattern of this logger's own file names, cached per application name and extension.</summary>
+        Regex OwnName(string appName)
+        {
+            string key = appName + "\n" + FileExtension;
+            if (_ownName == null || _ownNameKey != key)
+            {
+                _ownName = new Regex("^" + Regex.Escape(appName) + "_([0-9]{1,9})\\." + Regex.Escape(FileExtension) + "$", RegexOptions.CultureInvariant);
+                _ownNameKey = key;
+            }
+            return _ownName;
+        }
+
+        /// <summary>The highest number among this logger's own files in <see cref="Folder"/>, or zero when there are none.</summary>
+        int HighestOwnNumber(string appName)
+        {
+            DirectoryInfo folder = Folder;
+            folder.Refresh();
+            if (!folder.Exists)
+            {
+                return 0;
+            }
+            Regex ownName = OwnName(appName);
+            int highest = 0;
+            foreach (FileInfo candidate in folder.GetFiles())
+            {
+                Match match = ownName.Match(candidate.Name);
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int number) && number > highest)
+                {
+                    highest = number;
+                }
+            }
+            return highest;
         }
 
         /// <summary>
