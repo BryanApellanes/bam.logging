@@ -179,6 +179,36 @@ public class TextFileLoggerShould
     }
 
     [UnitTest]
+    public void KeepTheNewestFileAcrossARestartWithOnlyAByteLimit()
+    {
+        When.A<LogFolder>("holds four 2,000-byte files 5 to 8 from an earlier run, and a restarted logger with only MaxTotalBytes 5,000 writes one event and rolls",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                for (int number = 5; number <= 8; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 2000);
+                }
+                TextFileLogger restarted = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxBytes = 1, MaxTotalBytes = 5000 };
+                restarted.CommitLogEvent(new LogEvent { MessageSignature = "bytes-after-restart" });
+                string next = restarted.File.Name;
+                restarted.StopLoggingThread();
+                string written = System.IO.File.Exists(folder.PathOf($"{App}_9.log")) ? System.IO.File.ReadAllText(folder.PathOf($"{App}_9.log")) : string.Empty;
+                return new ByteRestartOutcome(folder.Names(), next, written, new FileInfo(folder.PathOf($"{App}_9.log")).Exists ? new FileInfo(folder.PathOf($"{App}_9.log")).Length : -1);
+            })
+            .TheTest
+            .ShouldPass<ByteRestartOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the restarted run writes past the highest number (9)", outcome.Written.Contains("bytes-after-restart"));
+                because.ItsTrue("and rolls to 10", outcome.Next == $"{App}_10.log");
+                because.ItsTrue($"the file it wrote ({outcome.WrittenBytes} bytes) survives the byte limit", outcome.Remaining.Contains($"{App}_9.log") && outcome.WrittenBytes < 1000);
+                because.ItsTrue("the earlier run's oldest files go first", !outcome.Remaining.Contains($"{App}_5.log") && !outcome.Remaining.Contains($"{App}_6.log"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
     public void KeepEveryFileByDefault()
     {
         When.A<LogFolder>("has five log files and no limits",
@@ -331,6 +361,8 @@ public class TextFileLoggerShould
     private sealed record RetentionOutcome(string Current, string[] Remaining);
 
     private sealed record RestartOutcome(string[] AfterRestart, string[] TwoRuns, string Newest);
+
+    private sealed record ByteRestartOutcome(string[] Remaining, string Next, string Written, long WrittenBytes);
 
     private sealed record BothLimitsOutcome(string[] CountBound, string[] BytesBound);
 
