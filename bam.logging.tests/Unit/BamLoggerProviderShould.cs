@@ -371,6 +371,44 @@ public class BamLoggerProviderShould
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void PassRetentionLimitsToTheTextFileLogger()
+    {
+        When.A<BamLoggingBridgeOptions>("sets a folder, MaxFileBytes, MaxFiles and MaxTotalBytes, then a MaxFileBytes of zero",
+            () => new BamLoggingBridgeOptions { Folder = Path.Combine(Path.GetTempPath(), "bam-bridge-retention-" + Guid.NewGuid().ToString("N")), MaxFileBytes = 5242880, MaxFiles = 20, MaxTotalBytes = 104857600, ConfigurationPath = "Logging:Airroamer" },
+            options =>
+            {
+                Bam.Logging.ILogger target = BamLoggingBuilderExtensions.CreateTarget(options, "bridge-retention");
+                TextFileLogger? file = target as TextFileLogger;
+                RetentionLimits limits = new RetentionLimits(file?.MaxBytes ?? -1, file?.MaxFiles ?? -1, file?.MaxTotalBytes ?? -1,
+                    file is not null && string.Equals(file.Folder.FullName.TrimEnd(Path.DirectorySeparatorChar), Path.GetFullPath(options.Folder).TrimEnd(Path.DirectorySeparatorChar), StringComparison.Ordinal));
+                target.StopLoggingThread();
+
+                BamLoggingBridgeOptions defaults = new BamLoggingBridgeOptions();
+                string? refusal = null;
+                try
+                {
+                    BamLoggingBuilderExtensions.CreateTarget(new BamLoggingBridgeOptions { Folder = options.Folder, MaxFileBytes = 0, ConfigurationPath = "Logging:Airroamer" }, "bridge-retention").StopLoggingThread();
+                }
+                catch (InvalidOperationException exception)
+                {
+                    refusal = exception.Message;
+                }
+                try { Directory.Delete(options.Folder, recursive: true); } catch (IOException) { }
+                return new RetentionOutcome(limits, new RetentionLimits(defaults.MaxFileBytes, defaults.MaxFiles, defaults.MaxTotalBytes, true), refusal);
+            })
+            .TheTest
+            .ShouldPass<RetentionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the text file logger writes to the configured folder", outcome.Applied.FolderMatches);
+                because.ItsTrue("each limit is applied as configured", outcome.Applied.MaxBytes == 5242880 && outcome.Applied.MaxFiles == 20 && outcome.Applied.MaxTotalBytes == 104857600);
+                because.ItsTrue("by default files are 1 MB and nothing is removed", outcome.Defaults.MaxBytes == 1048576 && outcome.Defaults.MaxFiles == 0 && outcome.Defaults.MaxTotalBytes == 0);
+                because.ItsTrue($"a MaxFileBytes of zero is refused under the host's path ({outcome.Refusal})", outcome.Refusal?.StartsWith("Logging:Airroamer:MaxFileBytes is 0", StringComparison.Ordinal) == true);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
     private sealed class BlockedBamLogger : Logger
     {
         private readonly ManualResetEventSlim _gate = new ManualResetEventSlim(false);
@@ -440,6 +478,10 @@ public class BamLoggerProviderShould
     private sealed record DropOutcome(long Dropped, long Observed, string? Refusal);
 
     private sealed record NamingOutcome(string? Instrument, string? Meter, string? LevelRefusal, string? BoundRefusal);
+
+    private sealed record RetentionLimits(long MaxBytes, int MaxFiles, long MaxTotalBytes, bool FolderMatches);
+
+    private sealed record RetentionOutcome(RetentionLimits Applied, RetentionLimits Defaults, string? Refusal);
 
     private sealed record TargetOutcome(bool DisabledInstalled, bool EnabledInstalled, bool InformationEnabled, bool WarningEnabled, bool IsTextFile, int Bound, bool FolderExists, bool BothIsMulti, string? BadLevel, LogLevel EmptyLevel);
 }

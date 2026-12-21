@@ -1,0 +1,297 @@
+using Bam.Logging;
+using Bam.Configuration;
+using Bam.Test;
+
+namespace Bam.Logging.Tests.Unit;
+
+/// <summary>Covers <see cref="TextFileLogger"/>'s retention and folder handling (bam.logging#1).</summary>
+[UnitTestMenu("TextFileLogger should", Selector = "tfl")]
+public class TextFileLoggerShould
+{
+    private const string App = "tflapp";
+
+    [UnitTest]
+    public void KeepAtMostMaxFilesRemovingTheLowestNumbersFirst()
+    {
+        When.A<LogFolder>("has five of the logger's files, newest-modified first, among foreign files, with MaxFiles 3",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                for (int number = 1; number <= 5; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 10);
+                    // Modification times run backwards, so mtime order would remove the wrong files.
+                    System.IO.File.SetLastWriteTimeUtc(folder.PathOf($"{App}_{number}.log"), DateTime.UtcNow.AddHours(-number));
+                }
+                folder.WriteForeignFiles();
+                TextFileLogger logger = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxFiles = 3 };
+                string current = logger.File.Name;
+                logger.StopLoggingThread();
+                return new RetentionOutcome(current, folder.Names());
+            })
+            .TheTest
+            .ShouldPass<RetentionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the next number is used for the new file", outcome.Current == $"{App}_6.log");
+                because.ItsTrue("the two highest-numbered old files stay, with the new file making three",
+                    outcome.Remaining.Where(name => !LogFolder.ForeignNames.Contains(name)).SequenceEqual(new[] { $"{App}_4.log", $"{App}_5.log" }));
+                because.ItsTrue("every foreign file survives", LogFolder.ForeignNames.All(outcome.Remaining.Contains));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepWithinMaxTotalBytes()
+    {
+        When.A<LogFolder>("has four 100-byte log files and MaxTotalBytes 250",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                for (int number = 1; number <= 4; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 100);
+                }
+                TextFileLogger logger = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxTotalBytes = 250 };
+                string current = logger.File.Name;
+                logger.StopLoggingThread();
+                return new RetentionOutcome(current, folder.Names());
+            })
+            .TheTest
+            .ShouldPass<RetentionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the oldest two go and the newest two (200 bytes) stay", outcome.Remaining.SequenceEqual(new[] { $"{App}_3.log", $"{App}_4.log" }));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void MeetBothLimitsWhenBothAreSet()
+    {
+        When.A<LogFolder>("has four 100-byte log files, once with MaxFiles 4 and 350 bytes, once with MaxFiles 4 and 150 bytes",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                LogFolder second = LogFolder.Create();
+                for (int number = 1; number <= 4; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 100);
+                    second.Write($"{App}_{number}.log", 100);
+                }
+                TextFileLogger countBound = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxFiles = 4, MaxTotalBytes = 350 };
+                TextFileLogger bytesBound = new TextFileLogger(new StaticApplicationNameProvider(App), second.Directory) { MaxFiles = 4, MaxTotalBytes = 150 };
+                _ = countBound.File;
+                _ = bytesBound.File;
+                countBound.StopLoggingThread();
+                bytesBound.StopLoggingThread();
+                return new BothLimitsOutcome(folder.Names(), second.Names());
+            })
+            .TheTest
+            .ShouldPass<BothLimitsOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("when the count binds, only the oldest file goes", outcome.CountBound.SequenceEqual(new[] { $"{App}_2.log", $"{App}_3.log", $"{App}_4.log" }));
+                because.ItsTrue("when the bytes bind, files go until the total fits", outcome.BytesBound.SequenceEqual(new[] { $"{App}_4.log" }));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void NeverRemoveTheFileItIsWriting()
+    {
+        When.A<LogFolder>("is written three events with MaxFiles 1 and MaxTotalBytes 1, then five events rolling every event with MaxFiles 2",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                TextFileLogger single = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxFiles = 1, MaxTotalBytes = 1 };
+                for (int index = 0; index < 3; index++)
+                {
+                    single.CommitLogEvent(new LogEvent { MessageSignature = $"single-{index}" });
+                }
+                single.StopLoggingThread();
+                string singleText = System.IO.File.ReadAllText(folder.PathOf($"{App}_1.log"));
+
+                LogFolder rolling = LogFolder.Create();
+                TextFileLogger roller = new TextFileLogger(new StaticApplicationNameProvider(App), rolling.Directory) { MaxBytes = 1, MaxFiles = 2 };
+                for (int index = 1; index <= 5; index++)
+                {
+                    roller.CommitLogEvent(new LogEvent { MessageSignature = $"roll-{index}" });
+                }
+                string next = roller.File.Name;
+                roller.StopLoggingThread();
+                string lastText = System.IO.File.Exists(rolling.PathOf($"{App}_5.log")) ? System.IO.File.ReadAllText(rolling.PathOf($"{App}_5.log")) : string.Empty;
+                return new OpenFileOutcome(folder.Names(), singleText, rolling.Names(), next, lastText);
+            })
+            .TheTest
+            .ShouldPass<OpenFileOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the only file, over both limits, is kept", outcome.SingleFolder.SequenceEqual(new[] { $"{App}_1.log" }));
+                because.ItsTrue("and holds every event", outcome.SingleText.Contains("single-0") && outcome.SingleText.Contains("single-2"));
+                because.ItsTrue("rolling keeps the last written file, with the next one making two", outcome.RollingFolder.SequenceEqual(new[] { $"{App}_5.log" }) && outcome.NextFile == $"{App}_6.log");
+                because.ItsTrue("the kept file holds the last event", outcome.LastText.Contains("roll-5"));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepEveryFileByDefault()
+    {
+        When.A<LogFolder>("has five log files and no limits",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                for (int number = 1; number <= 5; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 100);
+                }
+                TextFileLogger logger = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory);
+                string current = logger.File.Name;
+                logger.StopLoggingThread();
+                return new RetentionOutcome(current, folder.Names());
+            })
+            .TheTest
+            .ShouldPass<RetentionOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("all five stay", outcome.Remaining.Length == 5);
+                because.ItsTrue("the next number is used", outcome.Current == $"{App}_6.log");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void FailClearlyWhenTheFolderCannotBeCreated()
+    {
+        When.A<LogFolder>("is given a log folder under a regular file",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                folder.Write("blocker", 1);
+                DirectoryInfo impossible = new DirectoryInfo(Path.Combine(folder.PathOf("blocker"), "logs"));
+                try
+                {
+                    TextFileLogger logger = new TextFileLogger(new StaticApplicationNameProvider(App), impossible);
+                    logger.StopLoggingThread();
+                    return new FailureOutcome(null, string.Empty, impossible.FullName);
+                }
+                catch (Exception ex)
+                {
+                    return new FailureOutcome(ex.GetType().Name, ex.Message, impossible.FullName);
+                }
+            })
+            .TheTest
+            .ShouldPass<FailureOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("construction fails with InvalidOperationException", outcome.ExceptionType == nameof(InvalidOperationException));
+                because.ItsTrue("the message names the folder", outcome.Message.Contains(outcome.Folder));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void UseTheGivenFolderWithoutReadingTheDefault()
+    {
+        When.A<LogFolder>("writes and rolls through a logger given a folder, and through one that isn't",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                CountingLogger given = new CountingLogger(folder.Directory, folder.PathOf("unused-default")) { MaxBytes = 1 };
+                for (int index = 0; index < 3; index++)
+                {
+                    given.CommitLogEvent(new LogEvent { MessageSignature = $"given-{index}" });
+                }
+                given.StopLoggingThread();
+
+                LogFolder fallback = LogFolder.Create();
+                CountingLogger unset = new CountingLogger(null, fallback.Directory.FullName);
+                int beforeWrite = unset.DefaultReads;
+                unset.CommitLogEvent(new LogEvent { MessageSignature = "fallback-0" });
+                unset.CommitLogEvent(new LogEvent { MessageSignature = "fallback-1" });
+                unset.StopLoggingThread();
+                return new FolderOutcome(given.DefaultReads, folder.Names().Length, Directory.Exists(folder.PathOf("unused-default")),
+                    beforeWrite, unset.DefaultReads, fallback.Names());
+            })
+            .TheTest
+            .ShouldPass<FolderOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("a logger given a folder never reads the default", outcome.GivenDefaultReads == 0 && !outcome.DefaultCreated);
+                because.ItsTrue("it writes and rolls in the given folder", outcome.GivenFileCount == 3);
+                because.ItsTrue("an unset logger doesn't read the default at construction", outcome.UnsetReadsBeforeWrite == 0);
+                because.ItsTrue("it reads the default once, when it first writes", outcome.UnsetReadsAfterWrite == 1);
+                because.ItsTrue("and writes there", outcome.FallbackFiles.SequenceEqual(new[] { $"{App}_1.log" }));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    /// <summary>A temporary folder that tests fill with files and read back by name.</summary>
+    private sealed class LogFolder
+    {
+        public static readonly string[] ForeignNames = { "other_1.log", $"{App}_1.log.bak", $"{App}_x.log", $"{App}_2.txt", "notes.txt" };
+
+        private LogFolder(DirectoryInfo directory)
+        {
+            Directory = directory;
+        }
+
+        public DirectoryInfo Directory { get; }
+
+        public static LogFolder Create()
+        {
+            DirectoryInfo directory = new DirectoryInfo(Path.Combine(Path.GetTempPath(), "bam-tfl-" + Guid.NewGuid().ToString("N")));
+            directory.Create();
+            return new LogFolder(directory);
+        }
+
+        public string PathOf(string name) => Path.Combine(Directory.FullName, name);
+
+        public void Write(string name, int bytes) => System.IO.File.WriteAllText(PathOf(name), new string('x', bytes));
+
+        public void WriteForeignFiles()
+        {
+            foreach (string name in ForeignNames)
+            {
+                Write(name, 1000);
+            }
+        }
+
+        public string[] Names() => Directory.GetFiles().Select(file => file.Name).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+    }
+
+    /// <summary>Counts reads of the default folder, which a test points somewhere harmless.</summary>
+    private sealed class CountingLogger : TextFileLogger
+    {
+        private readonly string _default;
+
+        public CountingLogger(DirectoryInfo? folder, string defaultFolder)
+            : base(new StaticApplicationNameProvider(App))
+        {
+            _default = defaultFolder;
+            if (folder != null)
+            {
+                Folder = folder;
+            }
+        }
+
+        public int DefaultReads { get; private set; }
+
+        protected override string DefaultFolder()
+        {
+            DefaultReads++;
+            return _default;
+        }
+    }
+
+    private sealed record RetentionOutcome(string Current, string[] Remaining);
+
+    private sealed record BothLimitsOutcome(string[] CountBound, string[] BytesBound);
+
+    private sealed record OpenFileOutcome(string[] SingleFolder, string SingleText, string[] RollingFolder, string NextFile, string LastText);
+
+    private sealed record FailureOutcome(string? ExceptionType, string Message, string Folder);
+
+    private sealed record FolderOutcome(int GivenDefaultReads, int GivenFileCount, bool DefaultCreated, int UnsetReadsBeforeWrite, int UnsetReadsAfterWrite, string[] FallbackFiles);
+}

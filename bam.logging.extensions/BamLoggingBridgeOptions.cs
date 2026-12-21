@@ -38,6 +38,21 @@ public sealed class BamLoggingBridgeOptions
     /// <summary>Folder for the text file logger; empty uses Bam's default log path.</summary>
     public string Folder { get; set; } = string.Empty;
 
+    /// <summary>The largest a single log file grows before the text file logger starts the next one. Default 1 MB.</summary>
+    public long MaxFileBytes { get; set; } = 1048576;
+
+    /// <summary>
+    /// The most log files the text file logger keeps in its folder, the current one included; the oldest are removed
+    /// first. Zero or less keeps every file, which is the default.
+    /// </summary>
+    public int MaxFiles { get; set; }
+
+    /// <summary>
+    /// The most bytes the text file logger's files may take in its folder, the current one included; the oldest are
+    /// removed first. Zero or less keeps every file, which is the default.
+    /// </summary>
+    public long MaxTotalBytes { get; set; }
+
     /// <summary>
     /// The minimum MEL level forwarded, by name. Bam has no Debug or Trace level; entries at those levels are forwarded
     /// as Information when they pass the minimum. Default Information.

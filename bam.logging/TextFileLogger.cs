@@ -2,10 +2,15 @@
 	Copyright © Bryan Apellanes 2015  
 */
 
+using System.Text.RegularExpressions;
+
 namespace Bam.Logging
 {
     /// <summary>
-    /// A logger used to log events to a text file
+    /// A logger used to log events to a text file. Files are named <c>{application}_{number}.{extension}</c> in
+    /// <see cref="Folder"/>; a new number is used at every start and whenever the current file reaches
+    /// <see cref="MaxBytes"/>. Old files are removed only when <see cref="MaxFiles"/> or <see cref="MaxTotalBytes"/> is
+    /// set (bam.logging#1); by default nothing is removed.
     /// </summary>
     public class TextFileLogger: Logger
     {
@@ -13,6 +18,8 @@ namespace Bam.Logging
 
         /// <summary>
         /// Initializes a new instance of the <see cref="TextFileLogger"/> class with a 1 MB default max file size.
+        /// Logs go to Bam's profile data path unless <see cref="Folder"/> is set before the first event is written;
+        /// the profile path is only read when it is the folder actually used.
         /// </summary>
         /// <param name="applicationNameProvider">Provides the application name used in log file naming.</param>
         public TextFileLogger(IApplicationNameProvider applicationNameProvider)
@@ -22,10 +29,25 @@ namespace Bam.Logging
             _fileNumber = 1;
             MaxBytes = 1048576; // 1 MB
             FileExtension = "log";
-            Folder = new DirectoryInfo(GetProfileDataFolder());            
         }
 
+        /// <summary>
+        /// Initializes a new instance of the <see cref="TextFileLogger"/> class that writes to <paramref name="folder"/>,
+        /// creating it if needed, without touching Bam's profile data path.
+        /// </summary>
+        /// <param name="applicationNameProvider">Provides the application name used in log file naming.</param>
+        /// <param name="folder">The folder log files are written to.</param>
+        /// <exception cref="InvalidOperationException">The folder can't be created.</exception>
+        public TextFileLogger(IApplicationNameProvider applicationNameProvider, DirectoryInfo folder)
+            : this(applicationNameProvider)
+        {
+            ArgumentNullException.ThrowIfNull(folder);
+            Folder = folder;
+        }
 
+        /// <summary>
+        /// Gets or sets the application name provider used for log file naming.
+        /// </summary>
         protected IApplicationNameProvider ApplicationNameProvider { get; set; }
 
         /// <summary>
@@ -38,12 +60,40 @@ namespace Bam.Logging
             set;
         }
 
+        /// <summary>
+        /// The most log files this logger keeps in <see cref="Folder"/>, counting the one it is writing. When a new file
+        /// is started, the oldest files (by file number) are removed until the count fits. Zero or less keeps every
+        /// file, which is the default.
+        /// </summary>
+        public int MaxFiles
+        {
+            get;
+            set;
+        }
+
+        /// <summary>
+        /// The most bytes this logger's files may take in <see cref="Folder"/>, counting the one it is writing. When a
+        /// new file is started, the oldest files (by file number) are removed until the total fits. Zero or less keeps
+        /// every file, which is the default.
+        /// </summary>
+        public long MaxTotalBytes
+        {
+            get;
+            set;
+        }
+
+        /// <summary>
+        /// Gets or sets the file extension used for log files. Defaults to "log".
+        /// </summary>
         protected string FileExtension
         {
             get;
             set;
         }
 
+        /// <summary>
+        /// Gets or sets the current file number used in log file naming for rollover.
+        /// </summary>
         protected int FileNumber
         {
             get
@@ -58,54 +108,76 @@ namespace Bam.Logging
 
         DirectoryInfo _folder = null!;
         object _folderLock = new object();
+
         /// <summary>
-        /// Gets or sets the directory where logs are written.
+        /// Gets or sets the directory where log files are written. Setting it creates the directory; it fails with an
+        /// <see cref="InvalidOperationException"/> naming the folder when the directory can't be created. Unset, it is
+        /// Bam's profile data path, read the first time it's needed.
         /// </summary>
         public DirectoryInfo Folder
         {
             get
             {
-                return _folderLock.DoubleCheckLock(ref _folder, () => new DirectoryInfo(GetProfileDataFolder()));
+                return _folderLock.DoubleCheckLock(ref _folder, () => new DirectoryInfo(DefaultFolder()));
             }
             set
             {
-                _folder = value;
-                if (!_folder.Exists)
+                ArgumentNullException.ThrowIfNull(value);
+                try
                 {
-                    _folder.Create();
+                    value.Create();
                 }
-                this._fileNumber = 1;
-                this.SetNextFileInfo();
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is NotSupportedException)
+                {
+                    throw new InvalidOperationException($"The log folder '{value.FullName}' can't be created: {ex.Message}", ex);
+                }
+                lock (fileLock)
+                {
+                    _folder = value;
+                    this._fileNumber = 1;
+                    _file = null;
+                }
             }
         }
 
-        FileInfo _file = null!;
+        FileInfo? _file;
+
         /// <summary>
-        /// Gets the FileInfo representing the current log.  This will change as the file reaches 
-        /// the max size or entries per file for XmlLogger.
+        /// Gets the file currently being written to, choosing it (and applying retention) if none has been chosen yet.
         /// </summary>
         public FileInfo File
         {
             get
             {
-                return _file;
+                lock (fileLock)
+                {
+                    if (_file == null)
+                    {
+                        SetNextFileInfo();
+                    }
+                    return _file!;
+                }
             }
         }
 
         /// <summary>
-        /// Writes the specified logEvent to the file referenced by the File property
-        /// of the current TextFileLogger.
+        /// Appends the log event text to the current log file and rolls over to a new file if the size limit is reached.
         /// </summary>
-        /// <param name="logEvent">The log event to write to the file.</param>
+        /// <param name="logEvent">The log event to commit.</param>
         public override void CommitLogEvent(LogEvent logEvent)
         {
             string logText = GetLogText(logEvent);
 
-            logText.SafeAppendToFile(this._file.FullName);
+            logText.SafeAppendToFile(this.File.FullName);
 
             SetNextFileInfoIfNecessary();
         }
 
+        /// <summary>
+        /// Formats the log event as text for writing to the log file.
+        /// </summary>
+        /// <param name="logEvent">The log event to format.</param>
+        /// <returns>The formatted log text.</returns>
         protected virtual string GetLogText(LogEvent logEvent)
         {
             string logText = string.Format("{0}\r\n****************\r\n\r\n", logEvent.PropertiesToString());
@@ -113,18 +185,20 @@ namespace Bam.Logging
         }
 
         object fileLock = new object();
+
+        /// <summary>
+        /// Checks whether the current log file has exceeded the maximum size and rolls over to a new file if necessary.
+        /// </summary>
         protected virtual void SetNextFileInfoIfNecessary()
         {
-            if (_file == null)
+            lock (fileLock)
             {
-                SetNextFileInfo();
-            }
-            else
-            {
-                lock (fileLock)
-                {                    
-                    _file.Refresh();                    
+                if (_file == null)
+                {
+                    SetNextFileInfo();
+                    return;
                 }
+                _file.Refresh();
                 if (_file.Exists && _file.Length >= this.MaxBytes)
                 {
                     SetNextFileInfo();
@@ -133,7 +207,8 @@ namespace Bam.Logging
         }
 
         /// <summary>
-        /// Increments the file number if the current file number already exists.
+        /// Advances to the next available log file name in the current folder, then removes the oldest of this
+        /// logger's files beyond <see cref="MaxFiles"/> and <see cref="MaxTotalBytes"/>.
         /// </summary>
         protected void SetNextFileInfo()
         {
@@ -150,9 +225,85 @@ namespace Bam.Logging
                     fileName = string.Format("{0}_{1}.{2}", appName, _fileNumber, FileExtension);
                     _file = new FileInfo(Path.Combine(Folder.FullName, fileName));
                 }
+
+                Prune(appName, _file);
             }
         }
-        
+
+        /// <summary>
+        /// Removes this logger's oldest files, by file number, until <see cref="MaxFiles"/> and
+        /// <see cref="MaxTotalBytes"/> are met. Only files named <c>{application}_{number}.{extension}</c> are
+        /// considered, and <paramref name="current"/> is never removed. A file that can't be removed (in use by another
+        /// process) is skipped.
+        /// </summary>
+        void Prune(string appName, FileInfo current)
+        {
+            if (MaxFiles <= 0 && MaxTotalBytes <= 0)
+            {
+                return;
+            }
+            DirectoryInfo folder = Folder;
+            folder.Refresh();
+            if (!folder.Exists)
+            {
+                return;
+            }
+
+            Regex ownName = new Regex("^" + Regex.Escape(appName) + "_([0-9]{1,9})\\." + Regex.Escape(FileExtension) + "$", RegexOptions.CultureInvariant);
+            List<(int Number, FileInfo File)> owned = new List<(int Number, FileInfo File)>();
+            foreach (FileInfo candidate in folder.GetFiles())
+            {
+                if (string.Equals(candidate.FullName, current.FullName, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                Match match = ownName.Match(candidate.Name);
+                if (match.Success && int.TryParse(match.Groups[1].Value, out int number))
+                {
+                    owned.Add((number, candidate));
+                }
+            }
+            owned.Sort((left, right) => left.Number.CompareTo(right.Number));
+
+            current.Refresh();
+            int count = owned.Count + 1;
+            long total = (current.Exists ? current.Length : 0) + owned.Sum(entry => entry.File.Length);
+            foreach ((int Number, FileInfo File) oldest in owned)
+            {
+                bool tooMany = MaxFiles > 0 && count > MaxFiles;
+                bool tooBig = MaxTotalBytes > 0 && total > MaxTotalBytes;
+                if (!tooMany && !tooBig)
+                {
+                    break;
+                }
+                long length = oldest.File.Length;
+                try
+                {
+                    oldest.File.Delete();
+                    count -= 1;
+                    total -= length;
+                }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                {
+                    System.Diagnostics.Trace.WriteLine($"Couldn't remove old log file {oldest.File.Name}: {ex.Message}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// The folder used when <see cref="Folder"/> was never set; read only then, the first time a file is needed.
+        /// Bam's profile data path by default.
+        /// </summary>
+        /// <returns>The default folder path.</returns>
+        protected virtual string DefaultFolder()
+        {
+            return GetProfileDataFolder();
+        }
+
+        /// <summary>
+        /// Gets the default profile data folder path used for log file storage.
+        /// </summary>
+        /// <returns>The profile data folder path.</returns>
         protected static string GetProfileDataFolder()
         {
             return BamProfile.DataPath;
