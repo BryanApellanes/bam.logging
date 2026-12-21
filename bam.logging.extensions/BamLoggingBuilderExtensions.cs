@@ -106,8 +106,16 @@ public static class BamLoggingBuilderExtensions
 
     private static TextFileLogger TextFile(BamLoggingBridgeOptions options, StaticApplicationNameProvider names)
     {
-        TextFileLogger logger = new TextFileLogger(names);
-        if (!string.IsNullOrWhiteSpace(options.Folder))
+        if (options.MaxFileBytes <= 0)
+        {
+            throw new InvalidOperationException($"{options.ConfigurationPath}:MaxFileBytes is {options.MaxFileBytes}; it must be greater than zero.");
+        }
+        TextFileLogger logger;
+        if (string.IsNullOrWhiteSpace(options.Folder))
+        {
+            logger = new TextFileLogger(names);
+        }
+        else
         {
             string folder = Path.GetFullPath(options.Folder);
             // Log lines can hold user ids, tenant ids and internal addresses: owner-only on Unix.
@@ -119,8 +127,11 @@ public static class BamLoggingBuilderExtensions
             {
                 Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             }
-            logger.Folder = new DirectoryInfo(folder);
+            logger = new TextFileLogger(names, new DirectoryInfo(folder));
         }
+        logger.MaxBytes = options.MaxFileBytes;
+        logger.MaxFiles = options.MaxFiles;
+        logger.MaxTotalBytes = options.MaxTotalBytes;
         return logger;
     }
 }

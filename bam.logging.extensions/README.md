@@ -25,10 +25,15 @@ builder.Logging.AddBamLogging(options, "my-host");
 | `Enabled` | `true` |
 | `Target` | `TextFile` (or `Console`, `Both`) |
 | `Folder` | empty: Bam's default log path |
+| `MaxFileBytes` | `1048576` (1 MB); must be greater than zero |
+| `MaxFiles` | `0`: keep every file. Otherwise the oldest files (by number) are removed when a new file starts, the current one counting as one |
+| `MaxTotalBytes` | `0`: no byte limit. Otherwise the oldest files are removed until the folder's log files fit |
 | `MinimumLevel` | `Information` |
 | `MaxQueueLength` | `10000` |
 | `MeterName` | `Bam.Logging` |
 | `DroppedEventsInstrument` | `bam_log_events_dropped` |
 | `ConfigurationPath` | `Logging:Bam`, the path named in start-up errors |
+
+Retention assumes one writer per application name and folder: every matching `{application}_{number}.log` is treated as the logger's own. Give each process or replica its own folder (or application name). New files take one past the highest number already there, so the numbers keep growing across restarts.
 
 A host that already exports its own metrics sets `MeterName` and `DroppedEventsInstrument` to its own names. bamgateway, for example, uses `Bam.Gateway` and `gateway_log_events_dropped`.
