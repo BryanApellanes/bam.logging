@@ -16,7 +16,7 @@ builder.Logging.AddBamLogging(options, "my-host");
   - bam.base already escapes exception messages, and stack traces keep their one-frame-per-line form.
 - **Scopes** are written as unquoted `key=value`. A value can read like a second pair, but it can't start a new record.
 - **Bounded queue.** `MaxQueueLength` must be greater than zero, or start-up is refused. Drops are counted on the observable counter `DroppedEventsInstrument`, published on meter `MeterName`.
-- **Failed commits are counted.** When the sink refuses an entry (a full or read-only log volume, an unreachable sink), the logging thread keeps going and the entry is lost; the observable counter `FailedCommitsInstrument`, on the same meter, counts each one. With `Target: Both`, an entry either sink refused counts once.
+- **Failed commits are counted.** When writing an entry throws (a text file on a full or read-only volume), the logging thread keeps going and the entry is lost; the observable counter `FailedCommitsInstrument`, on the same meter, counts each one. With `Target: Both`, an entry either sink refused counts once. A sink that buffers and sends later, such as the remote logger, doesn't throw when its store is unreachable, so those losses aren't counted here.
 - **Shutdown drains the queue, within limits.** The host's container owns the provider, so disposing the host waits up to about 3.5 seconds (Bam's `StopLoggingThread`) for the queue to drain. A text file drains 10,000 entries well inside that; a slow sink may not.
 - **Filtering:** the provider's alias is `Bam`, so `Logging:Bam:LogLevel` filters apply to it.
 

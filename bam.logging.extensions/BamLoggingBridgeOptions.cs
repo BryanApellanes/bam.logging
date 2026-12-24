@@ -76,8 +76,8 @@ public sealed class BamLoggingBridgeOptions
     public string DroppedEventsInstrument { get; set; } = DefaultDroppedEventsInstrument;
 
     /// <summary>
-    /// The name of the failed-commits counter: entries the sink refused, such as a full or read-only log volume
-    /// (bam.logging#21). Default <see cref="DefaultFailedCommitsInstrument"/>.
+    /// The name of the failed-commits counter: entries whose commit threw, such as a text file on a full or read-only
+    /// volume (bam.logging#21). Default <see cref="DefaultFailedCommitsInstrument"/>.
     /// </summary>
     public string FailedCommitsInstrument { get; set; } = DefaultFailedCommitsInstrument;
 

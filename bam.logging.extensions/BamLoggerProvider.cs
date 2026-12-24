@@ -73,7 +73,7 @@ public sealed class BamLoggerProvider : Microsoft.Extensions.Logging.ILoggerProv
         _meter.CreateObservableCounter(droppedEventsInstrument, () => DroppedEventCount, "{event}",
             "Log entries the Bam logging bridge dropped because its queue was full.");
         _meter.CreateObservableCounter(failedCommitsInstrument, () => FailedCommitCount, "{event}",
-            "Log entries the Bam logging bridge's sink refused, such as on a full or read-only log volume.");
+            "Log entries whose commit threw in the Bam logging bridge's sink, such as a text file on a full or read-only volume.");
     }
 
     /// <summary>The name of the dropped-entries counter this provider publishes.</summary>
@@ -86,8 +86,9 @@ public sealed class BamLoggerProvider : Microsoft.Extensions.Logging.ILoggerProv
     public string FailedCommitsInstrument { get; }
 
     /// <summary>
-    /// Entries the Bam logger's sink refused (bam.logging#21): its commit thread keeps going past each one, so this is the
-    /// signal that entries are being lost. Zero for a target that isn't a Bam <see cref="Logger"/>.
+    /// Entries whose commit threw in the Bam logger (bam.logging#21), such as a text file on a full or read-only volume:
+    /// its commit thread keeps going past each one, so the entry is lost. A sink that buffers and sends later doesn't throw
+    /// when its store is unreachable and isn't counted here. Zero for a target that isn't a Bam <see cref="Logger"/>.
     /// </summary>
     public long FailedCommitCount => _target is Logger committing ? committing.FailedCommitCount : 0;
 
