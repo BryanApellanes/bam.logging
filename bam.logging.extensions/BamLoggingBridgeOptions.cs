@@ -26,6 +26,9 @@ public sealed class BamLoggingBridgeOptions
     /// <summary>The dropped-entries counter name used when a host doesn't set <see cref="DroppedEventsInstrument"/>.</summary>
     public const string DefaultDroppedEventsInstrument = "bam_log_events_dropped";
 
+    /// <summary>The failed-commits counter name used when a host doesn't set <see cref="FailedCommitsInstrument"/>.</summary>
+    public const string DefaultFailedCommitsInstrument = "bam_log_commits_failed";
+
     /// <summary>The configuration path used in error messages when a host doesn't set <see cref="ConfigurationPath"/>.</summary>
     public const string DefaultConfigurationPath = "Logging:Bam";
 
@@ -66,11 +69,17 @@ public sealed class BamLoggingBridgeOptions
     /// </summary>
     public int MaxQueueLength { get; set; } = 10000;
 
-    /// <summary>The name of the meter that carries the dropped-entries counter. Default <see cref="DefaultMeterName"/>.</summary>
+    /// <summary>The name of the meter that carries the dropped-entries and failed-commits counters. Default <see cref="DefaultMeterName"/>.</summary>
     public string MeterName { get; set; } = DefaultMeterName;
 
     /// <summary>The name of the dropped-entries counter. Default <see cref="DefaultDroppedEventsInstrument"/>.</summary>
     public string DroppedEventsInstrument { get; set; } = DefaultDroppedEventsInstrument;
+
+    /// <summary>
+    /// The name of the failed-commits counter: entries whose commit threw, such as a text file on a full or read-only
+    /// volume (bam.logging#21). Default <see cref="DefaultFailedCommitsInstrument"/>.
+    /// </summary>
+    public string FailedCommitsInstrument { get; set; } = DefaultFailedCommitsInstrument;
 
     /// <summary>The configuration path these options were bound from, used in start-up errors. Default <see cref="DefaultConfigurationPath"/>.</summary>
     public string ConfigurationPath { get; set; } = DefaultConfigurationPath;
