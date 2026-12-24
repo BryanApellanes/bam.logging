@@ -16,6 +16,7 @@ builder.Logging.AddBamLogging(options, "my-host");
   - bam.base already escapes exception messages, and stack traces keep their one-frame-per-line form.
 - **Scopes** are written as unquoted `key=value`. A value can read like a second pair, but it can't start a new record.
 - **Bounded queue.** `MaxQueueLength` must be greater than zero, or start-up is refused. Drops are counted on the observable counter `DroppedEventsInstrument`, published on meter `MeterName`.
+- **Failed commits are counted.** When the sink refuses an entry (a full or read-only log volume, an unreachable sink), the logging thread keeps going and the entry is lost; the observable counter `FailedCommitsInstrument`, on the same meter, counts each one. With `Target: Both`, an entry either sink refused counts once.
 - **Shutdown drains the queue, within limits.** The host's container owns the provider, so disposing the host waits up to about 3.5 seconds (Bam's `StopLoggingThread`) for the queue to drain. A text file drains 10,000 entries well inside that; a slow sink may not.
 - **Filtering:** the provider's alias is `Bam`, so `Logging:Bam:LogLevel` filters apply to it.
 
@@ -32,8 +33,9 @@ builder.Logging.AddBamLogging(options, "my-host");
 | `MaxQueueLength` | `10000` |
 | `MeterName` | `Bam.Logging` |
 | `DroppedEventsInstrument` | `bam_log_events_dropped` |
+| `FailedCommitsInstrument` | `bam_log_commits_failed`; must differ from `DroppedEventsInstrument` |
 | `ConfigurationPath` | `Logging:Bam`, the path named in start-up errors |
 
 Retention assumes one writer per application name and folder: every matching `{application}_{number}.log` is treated as the logger's own. Give each process or replica its own folder (or application name). New files take one past the highest number already there, so the numbers keep growing across restarts.
 
-A host that already exports its own metrics sets `MeterName` and `DroppedEventsInstrument` to its own names. bamgateway, for example, uses `Bam.Gateway` and `gateway_log_events_dropped`.
+A host that already exports its own metrics sets `MeterName`, `DroppedEventsInstrument` and `FailedCommitsInstrument` to its own names. bamgateway, for example, uses `Bam.Gateway` and `gateway_log_events_dropped`.

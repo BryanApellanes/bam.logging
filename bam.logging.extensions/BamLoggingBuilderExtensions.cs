@@ -30,10 +30,11 @@ public static class BamLoggingBuilderExtensions
         IBamLogger target = CreateTarget(options, applicationName);
         string meterName = options.MeterName;
         string instrument = options.DroppedEventsInstrument;
+        string failedInstrument = options.FailedCommitsInstrument;
         // Registered through a factory so the container owns the provider and disposes it with the host. Disposing
         // stops the Bam logging thread, which drains the queue into the sink; an instance passed to AddProvider is
         // never disposed, and whatever was still queued at shutdown would be lost.
-        logging.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(_ => new BamLoggerProvider(target, minimum, ownsTarget: true, meterName, instrument));
+        logging.Services.AddSingleton<Microsoft.Extensions.Logging.ILoggerProvider>(_ => new BamLoggerProvider(target, minimum, ownsTarget: true, meterName, instrument, failedInstrument));
         return logging;
     }
 

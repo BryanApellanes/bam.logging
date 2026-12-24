@@ -213,7 +213,7 @@ public class BamLoggerProviderShould
     public void UseTheHostsMeterInstrumentAndConfigurationPath()
     {
         When.A<BamLoggingBridgeOptions>("takes a host's names for the counter and its configuration",
-            () => new BamLoggingBridgeOptions { Target = BamLoggingTarget.Console, MeterName = "Host.Meter", DroppedEventsInstrument = "host_log_events_dropped", ConfigurationPath = "Telemetry:BamLogging" },
+            () => new BamLoggingBridgeOptions { Target = BamLoggingTarget.Console, MeterName = "Host.Meter", DroppedEventsInstrument = "host_log_events_dropped", FailedCommitsInstrument = "host_log_commits_failed", ConfigurationPath = "Telemetry:BamLogging" },
             options =>
             {
                 string? meterSeen = null;
@@ -229,10 +229,12 @@ public class BamLoggerProviderShould
                 ServiceCollection services = new ServiceCollection();
                 services.AddLogging(logging => logging.AddBamLogging(options, "bridge-tests"));
                 string? instrumentName;
+                string? failedName;
                 using (ServiceProvider provider = services.BuildServiceProvider())
                 {
                     BamLoggerProvider bridge = provider.GetServices<Microsoft.Extensions.Logging.ILoggerProvider>().OfType<BamLoggerProvider>().Single();
                     instrumentName = bridge.DroppedEventsInstrument;
+                    failedName = bridge.FailedCommitsInstrument;
                 }
                 string? levelRefusal = null;
                 try
@@ -252,15 +254,77 @@ public class BamLoggerProviderShould
                 {
                     boundRefusal = exception.Message;
                 }
-                return new NamingOutcome(instrumentName, meterSeen, levelRefusal, boundRefusal);
+                return new NamingOutcome(instrumentName, meterSeen, levelRefusal, boundRefusal, failedName);
             })
             .TheTest
             .ShouldPass<NamingOutcome>((because, outcome) =>
             {
                 because.ItsTrue("the provider publishes the host's instrument name", outcome.Instrument == "host_log_events_dropped");
                 because.ItsTrue($"on the host's meter ({outcome.Meter})", outcome.Meter == "Host.Meter");
+                because.ItsTrue($"and the host's failed-commits name ({outcome.FailedInstrument})", outcome.FailedInstrument == "host_log_commits_failed");
                 because.ItsTrue($"a level error names the host's key ({outcome.LevelRefusal})", outcome.LevelRefusal?.StartsWith("Telemetry:BamLogging:MinimumLevel 'Loud'", StringComparison.Ordinal) == true);
                 because.ItsTrue($"a bound error names the host's key ({outcome.BoundRefusal})", outcome.BoundRefusal?.StartsWith("Telemetry:BamLogging:MaxQueueLength is -1", StringComparison.Ordinal) == true);
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void ReportFailedCommitsAndKeepLogging()
+    {
+        When.A<RefusingBamLogger>("logs two entries the sink refuses around one it accepts",
+            () => new RefusingBamLogger(),
+            target =>
+            {
+                long observed = 0;
+                using MeterListener listener = new MeterListener();
+                listener.InstrumentPublished = (instrument, meterListener) =>
+                {
+                    if (instrument.Name == BamLoggingBridgeOptions.DefaultFailedCommitsInstrument)
+                    {
+                        meterListener.EnableMeasurementEvents(instrument);
+                    }
+                };
+                // Other tests' providers may publish 0 under the same name in this process: keep the largest value seen.
+                listener.SetMeasurementEventCallback<long>((instrument, value, tags, state) =>
+                {
+                    long seen = Interlocked.Read(ref observed);
+                    while (value > seen && Interlocked.CompareExchange(ref observed, value, seen) != seen)
+                    {
+                        seen = Interlocked.Read(ref observed);
+                    }
+                });
+                listener.Start();
+                long failed;
+                using (BamLoggerProvider provider = new BamLoggerProvider(target.StartLoggingThread(), ownsTarget: false))
+                {
+                    Microsoft.Extensions.Logging.ILogger logger = provider.CreateLogger("disk");
+                    logger.LogWarning("refuse one");
+                    logger.LogWarning("kept");
+                    logger.LogWarning("refuse two");
+                    target.BlockUntilEventQueueIsEmpty();
+                    failed = provider.FailedCommitCount;
+                    listener.RecordObservableInstruments();
+                }
+                target.StopLoggingThread();
+                string? clash = null;
+                try
+                {
+                    using BamLoggerProvider clashing = new BamLoggerProvider(new RefusingBamLogger(), ownsTarget: false, failedCommitsInstrument: BamLoggingBridgeOptions.DefaultDroppedEventsInstrument);
+                }
+                catch (ArgumentException exception)
+                {
+                    clash = exception.Message;
+                }
+                return new FailedCommitOutcome(failed, Interlocked.Read(ref observed), string.Join("|", target.Kept()), clash);
+            })
+            .TheTest
+            .ShouldPass<FailedCommitOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"the provider reports both refused entries ({outcome.Failed})", outcome.Failed == 2);
+                because.ItsTrue($"bam_log_commits_failed exports them ({outcome.Observed})", outcome.Observed == outcome.Failed);
+                because.ItsTrue($"the entry between them is still written ({outcome.Kept})", outcome.Kept.EndsWith("kept", StringComparison.Ordinal) && !outcome.Kept.Contains('|'));
+                because.ItsTrue($"the counter can't share the dropped-entries name ({outcome.Clash})", outcome.Clash?.Contains("needs its own name", StringComparison.Ordinal) == true);
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -430,6 +494,37 @@ public class BamLoggerProviderShould
         }
     }
 
+    private sealed class RefusingBamLogger : Logger
+    {
+        private readonly List<string> _kept = new List<string>();
+
+        public RefusingBamLogger()
+        {
+            CommitCycleDelay = 100;
+        }
+
+        public List<string> Kept()
+        {
+            lock (_kept)
+            {
+                return _kept.ToList();
+            }
+        }
+
+        public override void CommitLogEvent(LogEvent logEvent)
+        {
+            string text = logEvent.MessageVariableValues is { Length: > 0 } values ? values[0] ?? string.Empty : logEvent.MessageSignature;
+            if (text.Contains("refuse", StringComparison.Ordinal))
+            {
+                throw new IOException("the log volume is full");
+            }
+            lock (_kept)
+            {
+                _kept.Add(text);
+            }
+        }
+    }
+
     private sealed class RecordingBamLogger : Logger
     {
         private readonly List<Recorded> _entries = new List<Recorded>();
@@ -477,7 +572,9 @@ public class BamLoggerProviderShould
 
     private sealed record DropOutcome(long Dropped, long Observed, string? Refusal);
 
-    private sealed record NamingOutcome(string? Instrument, string? Meter, string? LevelRefusal, string? BoundRefusal);
+    private sealed record NamingOutcome(string? Instrument, string? Meter, string? LevelRefusal, string? BoundRefusal, string? FailedInstrument);
+
+    private sealed record FailedCommitOutcome(long Failed, long Observed, string Kept, string? Clash);
 
     private sealed record RetentionLimits(long MaxBytes, int MaxFiles, long MaxTotalBytes, bool FolderMatches);
 

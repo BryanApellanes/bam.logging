@@ -42,27 +42,38 @@ public sealed class BamLoggerProvider : Microsoft.Extensions.Logging.ILoggerProv
     /// <param name="target">The Bam logger that receives entries.</param>
     /// <param name="minimum">The minimum MEL level forwarded.</param>
     /// <param name="ownsTarget">Whether disposing the provider stops the Bam logger's thread.</param>
-    /// <param name="meterName">The meter that carries the dropped-entries counter.</param>
+    /// <param name="meterName">The meter that carries the dropped-entries and failed-commits counters.</param>
     /// <param name="droppedEventsInstrument">The dropped-entries counter's name.</param>
+    /// <param name="failedCommitsInstrument">The failed-commits counter's name; it must differ from <paramref name="droppedEventsInstrument"/>.</param>
     public BamLoggerProvider(
         IBamLogger target,
         LogLevel minimum = LogLevel.Information,
         bool ownsTarget = true,
         string meterName = BamLoggingBridgeOptions.DefaultMeterName,
-        string droppedEventsInstrument = BamLoggingBridgeOptions.DefaultDroppedEventsInstrument)
+        string droppedEventsInstrument = BamLoggingBridgeOptions.DefaultDroppedEventsInstrument,
+        string failedCommitsInstrument = BamLoggingBridgeOptions.DefaultFailedCommitsInstrument)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentException.ThrowIfNullOrWhiteSpace(meterName);
         ArgumentException.ThrowIfNullOrWhiteSpace(droppedEventsInstrument);
+        ArgumentException.ThrowIfNullOrWhiteSpace(failedCommitsInstrument);
+        if (string.Equals(droppedEventsInstrument, failedCommitsInstrument, StringComparison.Ordinal))
+        {
+            // Two counters under one name would add up in an exporter and hide which kind of loss it was.
+            throw new ArgumentException($"The failed-commits counter needs its own name; '{failedCommitsInstrument}' is already the dropped-entries counter.", nameof(failedCommitsInstrument));
+        }
         _target = target;
         _minimum = minimum;
         _ownsTarget = ownsTarget;
         DroppedEventsInstrument = droppedEventsInstrument;
+        FailedCommitsInstrument = failedCommitsInstrument;
         // The provider owns its meter, so the counter goes away with it. A host passes its own meter name to export the
         // counter wherever its other metrics go.
         _meter = new Meter(meterName);
         _meter.CreateObservableCounter(droppedEventsInstrument, () => DroppedEventCount, "{event}",
             "Log entries the Bam logging bridge dropped because its queue was full.");
+        _meter.CreateObservableCounter(failedCommitsInstrument, () => FailedCommitCount, "{event}",
+            "Log entries the Bam logging bridge's sink refused, such as on a full or read-only log volume.");
     }
 
     /// <summary>The name of the dropped-entries counter this provider publishes.</summary>
@@ -70,6 +81,15 @@ public sealed class BamLoggerProvider : Microsoft.Extensions.Logging.ILoggerProv
 
     /// <summary>Entries the Bam logger has dropped because its queue was full; zero for a logger without a bound.</summary>
     public long DroppedEventCount => _target is Logger bounded ? bounded.DroppedEventCount : 0;
+
+    /// <summary>The name of the failed-commits counter this provider publishes.</summary>
+    public string FailedCommitsInstrument { get; }
+
+    /// <summary>
+    /// Entries the Bam logger's sink refused (bam.logging#21): its commit thread keeps going past each one, so this is the
+    /// signal that entries are being lost. Zero for a target that isn't a Bam <see cref="Logger"/>.
+    /// </summary>
+    public long FailedCommitCount => _target is Logger committing ? committing.FailedCommitCount : 0;
 
     /// <summary>The Bam logger entries are forwarded to.</summary>
     public IBamLogger Target => _target;
