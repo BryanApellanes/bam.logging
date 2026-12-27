@@ -67,7 +67,8 @@ namespace Bam.Logging
 
         /// <summary>
         /// The most log files this logger keeps in <see cref="Folder"/>, counting the one it is writing. When a new file
-        /// is started, the oldest files (by file number) are removed until the count fits. Zero or less keeps every
+        /// is started (and, when <see cref="MaxFileAge"/> is set, on its periodic check between rolls), the oldest
+        /// files (by file number) are removed until the count fits. Zero or less keeps every
         /// file, which is the default. With 1, starting a file (at a roll, or the first write after a start) removes the
         /// previous one, so no earlier log survives; use 2 or more to keep history. Assumes this logger is the folder's
         /// only writer under its application name.
@@ -80,7 +81,8 @@ namespace Bam.Logging
 
         /// <summary>
         /// The most bytes this logger's files may take in <see cref="Folder"/>, counting the one it is writing. When a
-        /// new file is started, the oldest files (by file number) are removed until the total fits. Zero or less keeps
+        /// new file is started (and, when <see cref="MaxFileAge"/> is set, on its periodic check between rolls), the
+        /// oldest files (by file number) are removed until the total fits. Zero or less keeps
         /// every file, which is the default. Assumes this logger is the folder's only writer under its application name.
         /// </summary>
         public long MaxTotalBytes
@@ -90,11 +92,20 @@ namespace Bam.Logging
         }
 
         /// <summary>
-        /// The longest this logger keeps one of its earlier files after the file was last written. Files whose last
-        /// write is older are removed when a file is started (the first write after a start, and every roll) and, so a
-        /// logger that rarely rolls still ages files out, on a write at most once every
-        /// <see cref="MaxFileAgeCheckInterval"/>. The file being written is never removed. Null keeps files of any age,
-        /// which is the default; zero or a negative value is refused.
+        /// The longest this logger keeps one of its earlier files after the file was last written, and the longest it
+        /// writes to one file. Earlier files whose last write is older are removed when a file is started (the first
+        /// write after a start, and every roll) and, so a logger that rarely rolls still ages files out, on a write at
+        /// most once every <see cref="MaxFileAgeCheckInterval"/>. The file being written is never removed; instead,
+        /// once it was started more than <see cref="MaxFileAge"/> ago, the next write goes to a new file, which makes
+        /// the old one removable. Null keeps files of any age, which is the default; zero or a negative value is
+        /// refused.
+        /// <para>
+        /// So a line is not removed exactly <see cref="MaxFileAge"/> after it is written. Its file can take up to
+        /// <see cref="MaxFileAge"/> to be rolled, and then up to <see cref="MaxFileAge"/> plus
+        /// <see cref="MaxFileAgeCheckInterval"/> after its last write to be removed: every line is gone by the first
+        /// write at or after 2 × <see cref="MaxFileAge"/> + 1 hour from when it was written. Rolling and removal run
+        /// only on writes, so a logger that writes nothing removes nothing until its next write.
+        /// </para>
         /// </summary>
         /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
         public TimeSpan? MaxFileAge
@@ -121,6 +132,8 @@ namespace Bam.Logging
         public static readonly TimeSpan MaxFileAgeCheckInterval = TimeSpan.FromHours(1);
 
         DateTimeOffset _lastAgeCheck = DateTimeOffset.MinValue;
+
+        DateTimeOffset _fileStarted;
 
         /// <summary>
         /// The clock used to judge file age and when the next age check is due. Defaults to
@@ -223,13 +236,15 @@ namespace Bam.Logging
         }
 
         /// <summary>
-        /// Appends the log event text to the current log file and rolls over to a new file if the size limit is reached.
+        /// Appends the log event text to the current log file, first starting a new file when the current one is older
+        /// than <see cref="MaxFileAge"/>, and rolls over to a new file if the size limit is reached.
         /// </summary>
         /// <param name="logEvent">The log event to commit.</param>
         public override void CommitLogEvent(LogEvent logEvent)
         {
             string logText = GetLogText(logEvent);
 
+            SetNextFileInfoIfTooOld();
             logText.SafeAppendToFile(this.File.FullName);
 
             SetNextFileInfoIfNecessary();
@@ -249,7 +264,25 @@ namespace Bam.Logging
         object fileLock = new object();
 
         /// <summary>
+        /// Starts a new file when <see cref="MaxFileAge"/> is set and the current file was started more than
+        /// <see cref="MaxFileAge"/> ago, so a file a quiet logger keeps writing still becomes old enough to remove.
+        /// </summary>
+        protected virtual void SetNextFileInfoIfTooOld()
+        {
+            lock (fileLock)
+            {
+                TimeSpan? maxFileAge = MaxFileAge;
+                if (_file != null && maxFileAge.HasValue && Clock.GetUtcNow() - _fileStarted > maxFileAge.Value)
+                {
+                    SetNextFileInfo();
+                }
+            }
+        }
+
+        /// <summary>
         /// Checks whether the current log file has exceeded the maximum size and rolls over to a new file if necessary.
+        /// Otherwise, when <see cref="MaxFileAge"/> is set and <see cref="MaxFileAgeCheckInterval"/> has passed since the
+        /// last check, runs the whole prune (age, then <see cref="MaxFiles"/> and <see cref="MaxTotalBytes"/>).
         /// </summary>
         protected virtual void SetNextFileInfoIfNecessary()
         {
@@ -299,6 +332,7 @@ namespace Bam.Logging
                     fileName = string.Format("{0}_{1}.{2}", appName, _fileNumber, FileExtension);
                     _file = new FileInfo(Path.Combine(Folder.FullName, fileName));
                 }
+                _fileStarted = Clock.GetUtcNow();
 
                 Prune(appName, _file);
             }
@@ -347,8 +381,10 @@ namespace Bam.Logging
 
             if (maxFileAge.HasValue)
             {
-                DateTimeOffset cutoff = now - maxFileAge.Value;
-                owned.RemoveAll(entry => new DateTimeOffset(entry.File.LastWriteTimeUtc, TimeSpan.Zero) < cutoff && TryDelete(entry.File));
+                // Compare ages rather than subtracting MaxFileAge from now, which overflows for a very large age
+                // (TimeSpan.MaxValue, or a bare number bound as days) and would stop every prune.
+                TimeSpan limit = maxFileAge.Value;
+                owned.RemoveAll(entry => now - new DateTimeOffset(entry.File.LastWriteTimeUtc, TimeSpan.Zero) > limit && TryDelete(entry.File));
             }
 
             current.Refresh();

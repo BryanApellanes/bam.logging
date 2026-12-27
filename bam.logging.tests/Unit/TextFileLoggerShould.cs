@@ -370,11 +370,13 @@ public class TextFileLoggerShould
     [UnitTest]
     public void AgeOutFilesBetweenRollsAtMostHourlyButNeverTheCurrentFile()
     {
-        When.A<LogFolder>("has a 12-hour-old file, MaxFileAge 1 day and a clock moved on between writes that never roll",
+        When.A<LogFolder>("has a 12-hour-old file, MaxFileAge 1 day and a clock, 12 hours ahead of the files, moved on between writes that never roll",
             () => LogFolder.Create(),
             folder =>
             {
-                DateTimeOffset start = DateTimeOffset.UtcNow;
+                // The clock runs 12 hours ahead of the file system, so the file being written looks older than
+                // MaxFileAge by its last write while it was started less than MaxFileAge ago (no age roll).
+                DateTimeOffset start = DateTimeOffset.UtcNow.AddHours(12);
                 ManualClock clock = new ManualClock(start);
                 folder.Write($"{App}_1.log", 10);
                 folder.Age($"{App}_1.log", start.AddHours(-12));
@@ -389,8 +391,8 @@ public class TextFileLoggerShould
                 logger.CommitLogEvent(new LogEvent { MessageSignature = "second" });
                 string[] beforeDue = folder.Names();
 
-                // Two days on, the file being written is itself older than MaxFileAge by the clock.
-                clock.Now = start.AddDays(2);
+                // 20 hours on, the file being written was last written over a day ago by the clock.
+                clock.Now = start.AddHours(20);
                 logger.CommitLogEvent(new LogEvent { MessageSignature = "third" });
                 string[] afterDue = folder.Names();
                 string current = logger.File.Name;
@@ -443,6 +445,91 @@ public class TextFileLoggerShould
                 because.ItsTrue("the next roll removes it once it is older than MaxFileAge, keeping the recent files",
                     outcome.AfterRoll.SequenceEqual(new[] { $"{App}_2.log", $"{App}_3.log" }));
                 because.ItsTrue("the logger moves on to the next number", outcome.Next == $"{App}_4.log");
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void RollACurrentFileOlderThanMaxFileAgeSoItCanBeRemoved()
+    {
+        When.A<LogFolder>("is written by a quiet logger with MaxFileAge 1 day: at start, 12 hours on, just past a day, then 36 hours on",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                DateTimeOffset start = DateTimeOffset.UtcNow;
+                ManualClock clock = new ManualClock(start);
+                TextFileLogger logger = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxFileAge = TimeSpan.FromDays(1), Clock = clock };
+
+                logger.CommitLogEvent(new LogEvent { MessageSignature = "first" });
+                clock.Now = start.AddHours(12);
+                logger.CommitLogEvent(new LogEvent { MessageSignature = "second" });
+                // The file system doesn't follow the manual clock: date the last write as the clock sees it.
+                folder.Age($"{App}_1.log", start.AddHours(12));
+
+                clock.Now = start.AddDays(1).AddMinutes(1);
+                logger.CommitLogEvent(new LogEvent { MessageSignature = "third" });
+                string[] afterRoll = folder.Names();
+                string rolledTo = logger.File.Name;
+                string firstFileText = System.IO.File.ReadAllText(folder.PathOf($"{App}_1.log"));
+                string secondFileText = System.IO.File.ReadAllText(folder.PathOf($"{App}_2.log"));
+
+                // The first line was written at start; this is within 2 x MaxFileAge + 1 hour of it.
+                clock.Now = start.AddHours(36).AddMinutes(2);
+                logger.CommitLogEvent(new LogEvent { MessageSignature = "fourth" });
+                string[] afterPrune = folder.Names();
+                logger.StopLoggingThread();
+                return new AgeRollOutcome(afterRoll, rolledTo, firstFileText, secondFileText, afterPrune);
+            })
+            .TheTest
+            .ShouldPass<AgeRollOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("the write after a day goes to a new file, and the old one stays while it is young", outcome.AfterRoll.SequenceEqual(new[] { $"{App}_1.log", $"{App}_2.log" }) && outcome.RolledTo == $"{App}_2.log");
+                because.ItsTrue("the old file holds only the lines written before the roll", outcome.FirstFileText.Contains("first") && outcome.FirstFileText.Contains("second") && !outcome.FirstFileText.Contains("third"));
+                because.ItsTrue("the new file holds the line that rolled it", outcome.SecondFileText.Contains("third"));
+                because.ItsTrue("once its last write is over a day old, the next due check removes the old file", outcome.AfterPrune.SequenceEqual(new[] { $"{App}_2.log" }));
+            })
+            .SoBeHappy()
+            .UnlessItFailed();
+    }
+
+    [UnitTest]
+    public void KeepLoggingAndCountingWithTheLargestMaxFileAge()
+    {
+        When.A<LogFolder>("has three old files, MaxFileAge TimeSpan.MaxValue, MaxFiles 2 and a roll on every event, then four events",
+            () => LogFolder.Create(),
+            folder =>
+            {
+                for (int number = 1; number <= 3; number++)
+                {
+                    folder.Write($"{App}_{number}.log", 10);
+                    folder.Age($"{App}_{number}.log", DateTimeOffset.UtcNow.AddYears(-10));
+                }
+                TextFileLogger logger = new TextFileLogger(new StaticApplicationNameProvider(App), folder.Directory) { MaxBytes = 1, MaxFiles = 2, MaxFileAge = TimeSpan.MaxValue };
+                string? failure = null;
+                string firstText = string.Empty;
+                try
+                {
+                    logger.CommitLogEvent(new LogEvent { MessageSignature = "event-1" });
+                    firstText = System.IO.File.ReadAllText(folder.PathOf($"{App}_4.log"));
+                    for (int index = 2; index <= 4; index++)
+                    {
+                        logger.CommitLogEvent(new LogEvent { MessageSignature = $"event-{index}" });
+                    }
+                }
+                catch (Exception exception)
+                {
+                    failure = exception.GetType().Name + ": " + exception.Message;
+                }
+                logger.StopLoggingThread();
+                return new LargestAgeOutcome(failure, firstText, folder.Names());
+            })
+            .TheTest
+            .ShouldPass<LargestAgeOutcome>((because, outcome) =>
+            {
+                because.ItsTrue($"no commit throws ({outcome.Failure})", outcome.Failure is null);
+                because.ItsTrue("the first event is written", outcome.FirstText.Contains("event-1"));
+                because.ItsTrue("MaxFiles still applies: only the last written file stays, with the next one making two", outcome.Remaining.SequenceEqual(new[] { $"{App}_7.log" }));
             })
             .SoBeHappy()
             .UnlessItFailed();
@@ -568,6 +655,10 @@ public class TextFileLoggerShould
     private sealed record PeriodicAgeOutcome(string[] AfterFirst, string[] BeforeDue, string[] AfterDue, string Current, string CurrentText);
 
     private sealed record RollAgeOutcome(string[] AfterFirst, string[] AfterRoll, string Next);
+
+    private sealed record AgeRollOutcome(string[] AfterRoll, string RolledTo, string FirstFileText, string SecondFileText, string[] AfterPrune);
+
+    private sealed record LargestAgeOutcome(string? Failure, string FirstText, string[] Remaining);
 
     private sealed record AgeRefusalOutcome(string? Zero, string? Negative, bool StillSet);
 
