@@ -9,8 +9,8 @@ namespace Bam.Logging
     /// <summary>
     /// A logger used to log events to a text file. Files are named <c>{application}_{number}.{extension}</c> in
     /// <see cref="Folder"/>; a new number is used at every start and whenever the current file reaches
-    /// <see cref="MaxBytes"/>. Old files are removed only when <see cref="MaxFiles"/> or <see cref="MaxTotalBytes"/> is
-    /// set (bam.logging#1); by default nothing is removed.
+    /// <see cref="MaxBytes"/>. Old files are removed only when <see cref="MaxFiles"/>, <see cref="MaxTotalBytes"/>
+    /// (bam.logging#1) or <see cref="MaxFileAge"/> (bam.logging#25) is set; by default nothing is removed.
     /// <para>
     /// Retention assumes one writer per application name and folder: it treats every matching file as its own, so give
     /// each logger (each process or replica) its own folder or application name. A new file always takes one past the
@@ -88,6 +88,58 @@ namespace Bam.Logging
             get;
             set;
         }
+
+        /// <summary>
+        /// The longest this logger keeps one of its earlier files after the file was last written. Files whose last
+        /// write is older are removed when a file is started (the first write after a start, and every roll) and, so a
+        /// logger that rarely rolls still ages files out, on a write at most once every
+        /// <see cref="MaxFileAgeCheckInterval"/>. The file being written is never removed. Null keeps files of any age,
+        /// which is the default; zero or a negative value is refused.
+        /// </summary>
+        /// <exception cref="ArgumentOutOfRangeException">The value is zero or negative.</exception>
+        public TimeSpan? MaxFileAge
+        {
+            get
+            {
+                return _maxFileAge;
+            }
+            set
+            {
+                if (value.HasValue && value.Value <= TimeSpan.Zero)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), value, "MaxFileAge must be greater than zero, or null to keep files of any age.");
+                }
+                _maxFileAge = value;
+            }
+        }
+
+        TimeSpan? _maxFileAge;
+
+        /// <summary>
+        /// How often, at most, a write checks for files older than <see cref="MaxFileAge"/> between rolls. One hour.
+        /// </summary>
+        public static readonly TimeSpan MaxFileAgeCheckInterval = TimeSpan.FromHours(1);
+
+        DateTimeOffset _lastAgeCheck = DateTimeOffset.MinValue;
+
+        /// <summary>
+        /// The clock used to judge file age and when the next age check is due. Defaults to
+        /// <see cref="System.TimeProvider.System"/>; tests set their own.
+        /// </summary>
+        public TimeProvider Clock
+        {
+            get
+            {
+                return _clock;
+            }
+            set
+            {
+                ArgumentNullException.ThrowIfNull(value);
+                _clock = value;
+            }
+        }
+
+        TimeProvider _clock = TimeProvider.System;
 
         /// <summary>
         /// Gets or sets the file extension used for log files. Defaults to "log".
@@ -212,13 +264,18 @@ namespace Bam.Logging
                 if (_file.Exists && _file.Length >= this.MaxBytes)
                 {
                     SetNextFileInfo();
+                    return;
+                }
+                if (MaxFileAge.HasValue && Clock.GetUtcNow() - _lastAgeCheck >= MaxFileAgeCheckInterval)
+                {
+                    Prune(ApplicationNameProvider.GetApplicationName(), _file);
                 }
             }
         }
 
         /// <summary>
-        /// Advances to the next available log file name in the current folder, then removes the oldest of this
-        /// logger's files beyond <see cref="MaxFiles"/> and <see cref="MaxTotalBytes"/>.
+        /// Advances to the next available log file name in the current folder, then removes this logger's files older
+        /// than <see cref="MaxFileAge"/> and the oldest beyond <see cref="MaxFiles"/> and <see cref="MaxTotalBytes"/>.
         /// </summary>
         protected void SetNextFileInfo()
         {
@@ -248,16 +305,22 @@ namespace Bam.Logging
         }
 
         /// <summary>
-        /// Removes this logger's oldest files, by file number, until <see cref="MaxFiles"/> and
-        /// <see cref="MaxTotalBytes"/> are met. Only files named <c>{application}_{number}.{extension}</c> are
-        /// considered, and <paramref name="current"/> is never removed. A file that can't be removed (in use by another
-        /// process) is skipped.
+        /// Removes this logger's files last written more than <see cref="MaxFileAge"/> ago, then its oldest files, by
+        /// file number, until <see cref="MaxFiles"/> and <see cref="MaxTotalBytes"/> are met. Only files named
+        /// <c>{application}_{number}.{extension}</c> are considered, and <paramref name="current"/> is never removed. A
+        /// file that can't be removed (in use by another process) is skipped.
         /// </summary>
         void Prune(string appName, FileInfo current)
         {
-            if (MaxFiles <= 0 && MaxTotalBytes <= 0)
+            TimeSpan? maxFileAge = MaxFileAge;
+            if (MaxFiles <= 0 && MaxTotalBytes <= 0 && !maxFileAge.HasValue)
             {
                 return;
+            }
+            DateTimeOffset now = Clock.GetUtcNow();
+            if (maxFileAge.HasValue)
+            {
+                _lastAgeCheck = now;
             }
             DirectoryInfo folder = Folder;
             folder.Refresh();
@@ -282,6 +345,12 @@ namespace Bam.Logging
             }
             owned.Sort((left, right) => left.Number.CompareTo(right.Number));
 
+            if (maxFileAge.HasValue)
+            {
+                DateTimeOffset cutoff = now - maxFileAge.Value;
+                owned.RemoveAll(entry => new DateTimeOffset(entry.File.LastWriteTimeUtc, TimeSpan.Zero) < cutoff && TryDelete(entry.File));
+            }
+
             current.Refresh();
             int count = owned.Count + 1;
             long total = (current.Exists ? current.Length : 0) + owned.Sum(entry => entry.File.Length);
@@ -294,16 +363,26 @@ namespace Bam.Logging
                     break;
                 }
                 long length = oldest.File.Length;
-                try
+                if (TryDelete(oldest.File))
                 {
-                    oldest.File.Delete();
                     count -= 1;
                     total -= length;
                 }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
-                {
-                    System.Diagnostics.Trace.WriteLine($"Couldn't remove old log file {oldest.File.Name}: {ex.Message}");
-                }
+            }
+        }
+
+        /// <summary>Removes an old log file, tracing and returning false when it can't be removed.</summary>
+        static bool TryDelete(FileInfo file)
+        {
+            try
+            {
+                file.Delete();
+                return true;
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+            {
+                System.Diagnostics.Trace.WriteLine($"Couldn't remove old log file {file.Name}: {ex.Message}");
+                return false;
             }
         }
 

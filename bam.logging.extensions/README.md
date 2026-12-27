@@ -29,6 +29,7 @@ builder.Logging.AddBamLogging(options, "my-host");
 | `MaxFileBytes` | `1048576` (1 MB); must be greater than zero |
 | `MaxFiles` | `0`: keep every file. Otherwise the oldest files (by number) are removed when a new file starts, the current one counting as one |
 | `MaxTotalBytes` | `0`: no byte limit. Otherwise the oldest files are removed until the folder's log files fit |
+| `MaxFileAge` | unset: keep files of any age. A `TimeSpan` such as `30.00:00:00`; earlier files last written longer ago are removed at start-up, on each new file and on a write at most once an hour, never the file being written. Must be greater than zero |
 | `MinimumLevel` | `Information` |
 | `MaxQueueLength` | `10000` |
 | `MeterName` | `Bam.Logging` |

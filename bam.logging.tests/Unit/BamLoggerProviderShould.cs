@@ -2,6 +2,7 @@ using System.Diagnostics.Metrics;
 using Bam.Logging;
 using Bam.Logging.Extensions;
 using Bam.Test;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using BamLogEventType = Bam.Logging.LogEventType;
@@ -473,6 +474,61 @@ public class BamLoggerProviderShould
             .UnlessItFailed();
     }
 
+    [UnitTest]
+    public void BindMaxFileAgeFromConfigurationAndRefuseZeroOrNegative()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "bam-bridge-age-" + Guid.NewGuid().ToString("N"));
+        When.A<IConfiguration>("binds Logging:Airroamer with MaxFileAge 30 days, then tries zero and minus one hour",
+            () => new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["Logging:Airroamer:Folder"] = folder,
+                    ["Logging:Airroamer:MaxFileAge"] = "30.00:00:00",
+                    ["Logging:Airroamer:ConfigurationPath"] = "Logging:Airroamer",
+                })
+                .Build(),
+            configuration =>
+            {
+                BamLoggingBridgeOptions options = configuration.GetSection("Logging:Airroamer").Get<BamLoggingBridgeOptions>() ?? new BamLoggingBridgeOptions();
+                Bam.Logging.ILogger target = BamLoggingBuilderExtensions.CreateTarget(options, "bridge-age");
+                TimeSpan? applied = (target as TextFileLogger)?.MaxFileAge;
+                target.StopLoggingThread();
+
+                Bam.Logging.ILogger unsetTarget = BamLoggingBuilderExtensions.CreateTarget(new BamLoggingBridgeOptions { Folder = folder }, "bridge-age");
+                bool unsetApplied = unsetTarget is TextFileLogger { MaxFileAge: null };
+                unsetTarget.StopLoggingThread();
+
+                string? zero = Refusal(new BamLoggingBridgeOptions { Folder = folder, MaxFileAge = TimeSpan.Zero, ConfigurationPath = "Logging:Airroamer" });
+                string? negative = Refusal(new BamLoggingBridgeOptions { Folder = folder, MaxFileAge = TimeSpan.FromHours(-1), ConfigurationPath = "Logging:Airroamer" });
+                return new AgeBindingOutcome(options.MaxFileAge, applied, new BamLoggingBridgeOptions().MaxFileAge.HasValue, unsetApplied, zero, negative);
+            })
+            .TheTest
+            .ShouldPass<AgeBindingOutcome>((because, outcome) =>
+            {
+                because.ItsTrue("MaxFileAge binds from configuration", outcome.Bound == TimeSpan.FromDays(30));
+                because.ItsTrue("and is passed to the text file logger", outcome.Applied == TimeSpan.FromDays(30));
+                because.ItsFalse("it is unset by default", outcome.DefaultSet);
+                because.ItsTrue("unset leaves the text file logger without an age limit", outcome.UnsetApplied);
+                because.ItsTrue($"zero is refused under the host's path ({outcome.ZeroRefusal})", outcome.ZeroRefusal?.StartsWith("Logging:Airroamer:MaxFileAge is 00:00:00", StringComparison.Ordinal) == true);
+                because.ItsTrue($"a negative age is refused under the host's path ({outcome.NegativeRefusal})", outcome.NegativeRefusal?.StartsWith("Logging:Airroamer:MaxFileAge is -01:00:00", StringComparison.Ordinal) == true);
+            })
+            .SoBeHappy(_ => { try { Directory.Delete(folder, recursive: true); } catch (IOException) { } })
+            .UnlessItFailed();
+    }
+
+    private static string? Refusal(BamLoggingBridgeOptions options)
+    {
+        try
+        {
+            BamLoggingBuilderExtensions.CreateTarget(options, "bridge-age").StopLoggingThread();
+            return null;
+        }
+        catch (InvalidOperationException exception)
+        {
+            return exception.Message;
+        }
+    }
+
     private sealed class BlockedBamLogger : Logger
     {
         private readonly ManualResetEventSlim _gate = new ManualResetEventSlim(false);
@@ -579,6 +635,8 @@ public class BamLoggerProviderShould
     private sealed record RetentionLimits(long MaxBytes, int MaxFiles, long MaxTotalBytes, bool FolderMatches);
 
     private sealed record RetentionOutcome(RetentionLimits Applied, RetentionLimits Defaults, string? Refusal);
+
+    private sealed record AgeBindingOutcome(TimeSpan? Bound, TimeSpan? Applied, bool DefaultSet, bool UnsetApplied, string? ZeroRefusal, string? NegativeRefusal);
 
     private sealed record TargetOutcome(bool DisabledInstalled, bool EnabledInstalled, bool InformationEnabled, bool WarningEnabled, bool IsTextFile, int Bound, bool FolderExists, bool BothIsMulti, string? BadLevel, LogLevel EmptyLevel);
 }
