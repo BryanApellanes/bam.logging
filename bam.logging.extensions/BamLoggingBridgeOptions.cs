@@ -57,6 +57,17 @@ public sealed class BamLoggingBridgeOptions
     public long MaxTotalBytes { get; set; }
 
     /// <summary>
+    /// The longest the text file logger keeps an earlier log file after it was last written, and the longest it writes
+    /// to one file, as a <see cref="TimeSpan"/> in <c>d.hh:mm:ss</c> form (for example <c>30.00:00:00</c> for 30 days; a
+    /// bare number such as <c>2592000</c> binds as that many days, and <c>720:00:00</c> as 720 days). Older files are
+    /// removed at the first write after start-up, on each new file, and on a write at most once an hour; the file being
+    /// written is never removed, but once it is older than this the next write starts a new file. Every line is gone
+    /// by the first write at or after 2 × MaxFileAge + 1 hour from when it was written; a logger that writes nothing
+    /// removes nothing. Unset keeps files of any age, which is the default. Zero or negative is refused at start-up.
+    /// </summary>
+    public TimeSpan? MaxFileAge { get; set; }
+
+    /// <summary>
     /// The minimum MEL level forwarded, by name. Bam has no Debug or Trace level; entries at those levels are forwarded
     /// as Information when they pass the minimum. Default Information.
     /// </summary>

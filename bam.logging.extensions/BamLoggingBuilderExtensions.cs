@@ -111,6 +111,10 @@ public static class BamLoggingBuilderExtensions
         {
             throw new InvalidOperationException($"{options.ConfigurationPath}:MaxFileBytes is {options.MaxFileBytes}; it must be greater than zero.");
         }
+        if (options.MaxFileAge.HasValue && options.MaxFileAge.Value <= TimeSpan.Zero)
+        {
+            throw new InvalidOperationException($"{options.ConfigurationPath}:MaxFileAge is {options.MaxFileAge.Value}; it must be greater than zero, or unset to keep files of any age.");
+        }
         TextFileLogger logger;
         if (string.IsNullOrWhiteSpace(options.Folder))
         {
@@ -133,6 +137,7 @@ public static class BamLoggingBuilderExtensions
         logger.MaxBytes = options.MaxFileBytes;
         logger.MaxFiles = options.MaxFiles;
         logger.MaxTotalBytes = options.MaxTotalBytes;
+        logger.MaxFileAge = options.MaxFileAge;
         return logger;
     }
 }
